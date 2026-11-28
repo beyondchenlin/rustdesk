@@ -73,12 +73,47 @@ pub fn initialize_brand() {
 /// These are public deployment values, not credentials or a configuration-signing secret.
 /// This is called only after the immutable process profile and storage namespace are selected.
 pub fn apply_public_server_defaults(profile: crate::bk_profiles::Profile) {
+    if profile != crate::bk_profiles::Profile::Bk { return; }
     let mut defaults = config::DEFAULT_SETTINGS.write().unwrap();
     insert_public_server_defaults(&mut defaults, profile, [
         option_env!("BK_REMOTE_ID_SERVER"),
         option_env!("BK_REMOTE_SERVER_KEY"),
         option_env!("BK_REMOTE_API_SERVER"),
     ]);
+    let server_pair = ["custom-rendezvous-server", "key"]
+        .map(|key| defaults.get(key).cloned().unwrap_or_default());
+    drop(defaults);
+    if server_pair[0].is_empty()
+        || !crate::decode64(&server_pair[1]).map(|key| key.len() == 32).unwrap_or(false)
+    {
+        return;
+    }
+    // Bulk-saved empty values otherwise hide the defaults after an upgrade.
+    let mut stored = config::Config2::get();
+    if remove_empty_public_server_options(&mut stored.options, &server_pair) {
+        config::Config2::set(stored);
+    }
+}
+
+fn remove_empty_public_server_options(
+    options: &mut std::collections::HashMap<String, String>,
+    server_pair: &[String; 2],
+) -> bool {
+    let keys = ["custom-rendezvous-server", "key"];
+    // A different explicit endpoint or public key must not acquire the other half.
+    if keys.iter().zip(server_pair).any(|(key, expected)| {
+        options.get(*key).is_some_and(|value| !value.is_empty() && value != expected)
+    }) {
+        return false;
+    }
+    let mut changed = false;
+    for key in keys {
+        if options.get(key).is_some_and(String::is_empty) {
+            options.remove(key);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn insert_public_server_defaults(
@@ -429,6 +464,48 @@ mod tests {
         assert!(!empty.contains_key("custom-rendezvous-server"));
         assert!(!empty.contains_key("key"));
         assert!(!empty.contains_key("api-server"));
+    }
+
+    #[test]
+    fn saved_empty_server_fields_adopt_the_complete_public_defaults() {
+        let pair = ["id.example.test".to_owned(), crate::encode64([7u8; 32])];
+        for stored_server in ["", pair[0].as_str()] {
+            let mut options = std::collections::HashMap::from([
+                ("custom-rendezvous-server".to_owned(), stored_server.to_owned()),
+                ("key".to_owned(), String::new()),
+                ("api-server".to_owned(), String::new()),
+                ("approve-mode".to_owned(), "click".to_owned()),
+            ]);
+            assert!(remove_empty_public_server_options(&mut options, &pair));
+            let mut effective = std::collections::HashMap::from([
+                ("custom-rendezvous-server".to_owned(), pair[0].clone()),
+                ("key".to_owned(), pair[1].clone()),
+            ]);
+            effective.extend(options);
+            assert_eq!(effective["custom-rendezvous-server"], pair[0]);
+            assert_eq!(effective["key"], pair[1]);
+            assert_eq!(effective["api-server"], "");
+            assert_eq!(effective["approve-mode"], "click");
+        }
+    }
+
+    #[test]
+    fn explicit_server_values_never_acquire_another_public_default_pair() {
+        let pair = ["id.example.test".to_owned(), crate::encode64([7u8; 32])];
+        let other_key = crate::encode64([8u8; 32]);
+        for (server, key) in [
+            ("other.example.test", ""),
+            ("", other_key.as_str()),
+            (pair[0].as_str(), pair[1].as_str()),
+        ] {
+            let mut options = std::collections::HashMap::from([
+                ("custom-rendezvous-server".to_owned(), server.to_owned()),
+                ("key".to_owned(), key.to_owned()),
+            ]);
+            let original = options.clone();
+            assert!(!remove_empty_public_server_options(&mut options, &pair));
+            assert_eq!(options, original);
+        }
     }
 
     fn context() -> EnrollmentContext<'static> {

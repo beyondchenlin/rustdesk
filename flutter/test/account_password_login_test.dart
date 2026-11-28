@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -11,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   String hidePasswordLogin = '';
+  String apiServer = 'https://example.com';
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
 
@@ -40,8 +42,7 @@ class _Binding extends Fake implements RustdeskImpl {
   bool isDisableGroupPanel({dynamic hint}) => false;
 
   @override
-  Future<String> mainGetApiServer({dynamic hint}) async =>
-      'https://example.com';
+  Future<String> mainGetApiServer({dynamic hint}) async => apiServer;
 
   @override
   Future<void> mainHttpRequest(
@@ -90,6 +91,16 @@ void main() {
     addTearDown(gFFI.dialogManager.dismissAll);
     await tester.pumpAndSettle();
   }
+
+  test('account login reports an unconfigured API server', () async {
+    addTearDown(() => binding.apiServer = 'https://example.com');
+    for (final apiServer in ['', '   ']) {
+      binding.apiServer = apiServer;
+      await expectLater(gFFI.userModel.login(LoginRequest()),
+          throwsA(isA<RequestException>().having((e) => e.cause, 'cause',
+              'Configure the account server first')));
+    }
+  });
 
   for (final option in ['', 'N', 'Y']) {
     testWidgets('account password visibility with option "$option"',

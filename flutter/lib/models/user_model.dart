@@ -237,6 +237,9 @@ class UserModel {
   /// throw [RequestException]
   Future<LoginResponse> login(LoginRequest loginRequest) async {
     final url = await bind.mainGetApiServer();
+    if (url.trim().isEmpty) {
+      throw RequestException(0, 'Configure the account server first');
+    }
     final resp = await http.post(Uri.parse('$url/api/login'),
         body: jsonEncode(loginRequest.toJson()));
 
