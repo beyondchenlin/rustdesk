@@ -24,6 +24,16 @@ impl Session {
         response: LoginResponse,
         interface: &impl crate::client::Interface,
     ) -> LoginResponse {
+        let account = interface.get_lch().read().unwrap().bk_account.clone();
+        if let Some(account) = account {
+            if matches!(response.union.as_ref(), Some(login_response::Union::PeerInfo(_))) && account.is_waiting_for_user() {
+                if let Err(error) = account.authorize().await {
+                    let mut rejected = LoginResponse::new();
+                    rejected.set_error(error.to_string());
+                    return rejected;
+                }
+            }
+        }
         match self.response(&response).await {
             Ok(supported) => {
                 interface.get_lch().write().unwrap().enable_trusted_devices = supported
@@ -52,6 +62,7 @@ impl Session {
         secured: bool,
         key: Option<&[u8]>,
     ) -> ResultType<Self> {
+        if login.bk_account.is_some() { return Ok(Self::default()); }
         if crate::common::is_direct_ip_access(login.get_id()) {
             return Ok(Self {
                 credentials: Some(Credentials::direct_ip(login.get_id())),

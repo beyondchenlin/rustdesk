@@ -1426,6 +1426,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        {
+            let mut lc = self.lc.write().unwrap();
+            if let Some(account) = &lc.bk_account { account.cancel(); }
+            lc.clear_account_input();
+        }
         self.send(Data::Close);
     }
 
@@ -1814,6 +1819,14 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn handle_peer_info(&self, mut pi: PeerInfo) {
+        let account_save = self.lc.read().unwrap().save_account_password();
+        if let Err(error) = account_save {
+            self.msgbox("custom-error-bk-account", "Error", error, "");
+            if error != crate::bk_account_credentials::UNAVAILABLE {
+                self.close();
+                return;
+            }
+        }
         log::debug!("handle_peer_info :{:?}", pi);
         self.lc.write().unwrap().peer_info = Some(pi.clone());
         if pi.current_display as usize >= pi.displays.len() {
@@ -1977,7 +1990,18 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
-    let token = LocalConfig::get_option("access_token");
+    let token = crate::bk_remote::connection_access_token(
+        crate::bk_profiles::current(),
+        &crate::ui_interface::get_api_server(),
+        if crate::bk_profiles::current() == crate::bk_profiles::Profile::Official {
+            LocalConfig::get_option("access_token")
+        } else {
+            let token = LocalConfig::get_option("access_token");
+            crate::bk_service_settings::cached_account().ok()
+                .filter(|snapshot| crate::bk_account_auth::session_matches(snapshot,&token))
+                .map(|_|token).unwrap_or_default()
+        },
+    );
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {

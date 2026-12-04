@@ -7,7 +7,7 @@ use super::{
         trusted_install_environment, BATCH_SHORTCUT_COPY_FAILURE_EXIT_CODE, CMD_RELATIVE_PATH,
         WIN7_SHELL_EXECUTE_MAX_PARAMETER_CHARS,
     },
-    validate_install_app_name, ResultType,
+    validate_install_app_name as validate_strict_install_app_name, ResultType,
 };
 use hbb_common::{bail, log};
 use std::{fs, io, path::Path};
@@ -101,6 +101,15 @@ fn protected_install_parameters(script: &InstallCommandScript) -> ResultType<Str
     Ok(parameters)
 }
 
+// Only this exact fixed brand is covered by the quoted Windows installer templates.
+fn validate_install_app_name(app_name: &str) -> ResultType<()> {
+    if app_name == "BK Remote" {
+        Ok(())
+    } else {
+        validate_strict_install_app_name(app_name)
+    }
+}
+
 pub(super) fn run_cmds(cmds: impl Into<InstallCommands>, show: bool, tip: &str) -> ResultType<()> {
     validate_install_app_name(&crate::get_app_name())?;
     let path = directory::path()?.with_extension("bat");
@@ -159,6 +168,22 @@ mod tests {
     use super::*;
     use std::{os::windows::process::CommandExt, process::Stdio};
 
+    #[test]
+    fn bk_brand_installer_validation_preserves_strict_custom_names() {
+        for name in [
+            "", "Rust Desk", "BK  Remote", "BK Remote ", " BK Remote",
+            "BK Remote/../../other", r"BK Remote\..\other",
+            "BK Remote&whoami", "BK Remote|whoami", "BK Remote\"",
+            "BK Remote%TEMP%", "BK Remote\r\nwhoami",
+        ] {
+            assert!(validate_install_app_name(name).is_err(), "{name:?}");
+        }
+        for name in ["RustDesk", "RustDesk-2", "_RustDesk", "-RustDesk"] {
+            assert!(validate_install_app_name(name).is_ok(), "{name}");
+        }
+        assert_eq!(crate::get_app_name(), "BK Remote");
+        assert!(validate_install_app_name(&crate::get_app_name()).is_ok());
+    }
     #[test]
     fn protected_handoff_preserves_shortcuts_failures_and_cleanup() {
         const COMMAND_FAILURE: u32 = 77;

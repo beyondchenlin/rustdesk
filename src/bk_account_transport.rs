@@ -6,7 +6,7 @@ mod route;
 
 use self::core::{AccountRequest, AccountResponse};
 use hbb_common::{
-    config::{LocalConfig, Socks5Server},
+    config::Socks5Server,
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, TlsType},
 };
 use serde_json::json;
@@ -23,14 +23,13 @@ impl Drop for Permit {
 
 fn session_is_current(request: &AccountRequest) -> bool {
     crate::bk_profiles::is_current()
-        && LocalConfig::get_option("access_token") == request.token
-        && crate::bk_service_settings::cached()
-            .and_then(|snapshot| snapshot.account_origin())
-            .as_deref()
-            == Ok(request.audience.as_str())
+        && crate::bk_service_settings::cached_account().map(|snapshot|
+            crate::bk_account_auth::session_matches(&snapshot, &request.token)
+                && snapshot.account_origin().as_deref() == Ok(request.audience.as_str())
+        ).unwrap_or(false)
 }
 
-fn native_client(
+pub(crate) fn native_client(
     audience: &str,
     conf: &Option<Socks5Server>,
 ) -> Result<reqwest::blocking::Client, &'static str> {
@@ -63,6 +62,10 @@ fn native_client(
     core::finish_client(builder, proxy)
 }
 
+pub(crate) fn validate_device_route(audience: &str, has_proxy: bool) -> Result<(), &'static str> {
+    route::validate(audience, has_proxy)
+}
+
 fn perform(request: AccountRequest) -> Result<AccountResponse, &'static str> {
     if !session_is_current(&request) {
         return Err(core::SESSION_CHANGED);
@@ -72,14 +75,14 @@ fn perform(request: AccountRequest) -> Result<AccountResponse, &'static str> {
         .enable_all()
         .build()
         .map_err(|_| core::REQUEST_FAILED)?;
-    let snapshot = runtime.block_on(crate::bk_service_settings::read())?;
+    let snapshot = runtime.block_on(crate::bk_service_settings::read_account())?;
     if snapshot.account_origin().as_deref() != Ok(request.audience.as_str()) {
         return Err(core::SESSION_CHANGED);
     }
     route::validate(&request.audience, snapshot.socks.is_some())?;
     let client = native_client(&request.audience, &snapshot.socks)?;
     let response = core::execute(&request, client, || session_is_current(&request))?;
-    let current = runtime.block_on(crate::bk_service_settings::read())?;
+    let current = runtime.block_on(crate::bk_service_settings::read_account())?;
     if !snapshot.same_route(&current) || !session_is_current(&request) {
         return Err(core::SESSION_CHANGED);
     }

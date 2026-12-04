@@ -42,7 +42,7 @@ pub fn changes_authentication(options: &HashMap<String, String>) -> bool {
 pub async fn update_options(options: HashMap<String, String>) -> ResultType<()> {
     let old = Config::get_options();
     let new = config::effective_options(options.clone());
-    let revoke = authentication_changed(&old, &new);
+    let revoke = authentication_changed(&old, &new) || crate::bk_manual_trust::changes(&new);
     config::update_auth(revoke, move || config::set_options(options)).await
 }
 

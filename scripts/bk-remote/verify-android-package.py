@@ -79,6 +79,12 @@ def main():
     parser.add_argument("--sdk", type=pathlib.Path, default=pathlib.Path("/mnt/d/demo2/bk-remote-android-sdk"))
     args = parser.parse_args()
     apk, source = args.apk.resolve(), args.source.resolve()
+    version = re.search(r"^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)\s*$",
+                        (source / "flutter/pubspec.yaml").read_text(encoding="utf-8"), re.MULTILINE)
+    if version is None:
+        raise ValueError("Frozen source has no explicit application version and build number")
+    expected_version_name = version[1]
+    expected_version_code = str(2000 + int(version[2]))
     run = apk.parent / ("inspection-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
     run.mkdir()
     apk_bytes = apk.read_bytes()
@@ -119,9 +125,10 @@ def main():
     if package:
         report.update(package=package[1], version_code=package[2], version_name=package[3])
         require(package[1] == "com.bkremote.client", "Wrong application identifier")
-        require(package[3] == "1.5.3", "Wrong release version")
-        # Flutter 3.24.5 assigns arm64 split code = 2*1000 + pubspec build number 71.
-        require(package[2] == "2071", "Unexpected architecture-specific version code")
+        require(package[3] == expected_version_name, "Wrong release version")
+        # Fixed Flutter 3.24.5 assigns the arm64 split code = 2*1000 + build number.
+        require(package[2] == expected_version_code, "Unexpected architecture-specific version code")
+        report["frozen_source_version"] = expected_version_name + "+" + version[2]
     require("sdkVersion:'22'" in badging.stdout, "Unexpected minimum Android SDK")
     require("targetSdkVersion:'36'" in badging.stdout, "Unexpected target Android SDK")
     require("application-label:'BK Remote'" in badging.stdout, "Wrong application brand")

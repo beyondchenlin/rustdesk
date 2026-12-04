@@ -423,13 +423,20 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
 
   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
     debugPrint(
-        "[Remote Page] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+        "[Remote Page] call ${call.method} from window $fromWindowId");
 
     dynamic returnValue;
     // for simplify, just replace connectionId
     if (call.method == kWindowEventNewRemoteDesktop) {
       final args = jsonDecode(call.arguments);
       final id = args['id'];
+      final loginMethod = args['loginMethod'];
+      final accountRequest = loginMethod is String &&
+          loginMethod.startsWith('bk-account');
+      if (accountRequest &&
+          tabController.state.value.tabs.any((tab) => tab.key == id)) {
+        return false;
+      }
       final switchUuid = args['switch_uuid'];
       final sessionId = args['session_id'];
       final tabWindowId = args['tab_window_id'];
@@ -479,6 +486,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           isSharedPassword: args['isSharedPassword'],
         ),
       ));
+      if (accountRequest) return true;
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {

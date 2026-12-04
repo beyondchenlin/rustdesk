@@ -31,12 +31,16 @@ class _PeerCard extends StatefulWidget {
   final PeerTabIndex tab;
   final Function(BuildContext, String) connect;
   final PopupMenuEntryBuilder popupMenuEntryBuilder;
+  final bool managed;
+  final bool? managedOnline;
 
   const _PeerCard(
       {required this.peer,
       required this.tab,
       required this.connect,
       required this.popupMenuEntryBuilder,
+      this.managed = false,
+      this.managedOnline,
       Key? key})
       : super(key: key);
 
@@ -60,6 +64,17 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   Widget gestureDetector({required Widget child}) {
+    if (widget.managed) {
+      // A managed card resolves through the account flow, not native selection.
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => widget.connect(context, widget.peer.id),
+        onSecondaryTapDown: (details) =>
+            _openManagedMenu(details.globalPosition),
+        onLongPressStart: (details) => _openManagedMenu(details.globalPosition),
+        child: child,
+      );
+    }
     final PeerTabModel peerTabModel = Provider.of(context);
     final peer = super.widget.peer;
     return GestureDetector(
@@ -81,6 +96,25 @@ class _PeerCardState extends State<_PeerCard>
         },
         onLongPress: () => peerTabModel.select(peer),
         child: child);
+  }
+
+  void _openManagedMenu(Offset position) {
+    _menuPos = RelativeRect.fromLTRB(
+        position.dx, position.dy, position.dx, position.dy);
+    _showPeerMenu(widget.peer.id);
+  }
+
+  Widget _online(double padding, Peer peer) {
+    if (!widget.managed) return getOnline(padding, peer.online);
+    final online = widget.managedOnline;
+    if (online != null) return getOnline(padding, online);
+    return Tooltip(
+      message: translate('Unknown'),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(0, 4, padding, 4),
+        child: const CircleAvatar(radius: 3, backgroundColor: Colors.grey),
+      ),
+    );
   }
 
   Widget _buildPortrait() {
@@ -131,7 +165,9 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   bool _showNote(Peer peer) {
-    return peerTabShowNote(widget.tab) && peer.note.isNotEmpty;
+    return !widget.managed &&
+        peerTabShowNote(widget.tab) &&
+        peer.note.isNotEmpty;
   }
 
   makeChild(bool isPortrait, Peer peer) {
@@ -186,7 +222,7 @@ class _PeerCardState extends State<_PeerCard>
                   child: Column(
                     children: [
                       Row(children: [
-                        getOnline(isPortrait ? 4 : 8, peer.online),
+                        _online(isPortrait ? 4 : 8, peer),
                         Expanded(
                             child: Text(
                           peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
@@ -249,8 +285,10 @@ class _PeerCardState extends State<_PeerCard>
 
   Widget _buildPeerTile(
       BuildContext context, Peer peer, Rx<BoxDecoration?>? deco) {
-    hideUsernameOnCard ??=
-        bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
+    if (!widget.managed) {
+      hideUsernameOnCard ??=
+          bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
+    }
     final colors = _frontN(peer.tags, 25)
         .map((e) => gFFI.abModel.getCurrentAbTagColor(e))
         .toList();
@@ -283,8 +321,10 @@ class _PeerCardState extends State<_PeerCard>
 
   Widget _buildPeerCard(
       BuildContext context, Peer peer, Rx<BoxDecoration?> deco) {
-    hideUsernameOnCard ??=
-        bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
+    if (!widget.managed) {
+      hideUsernameOnCard ??=
+          bind.mainGetBuildinOption(key: kHideUsernameOnCard) == 'Y';
+    }
     final name = hideUsernameOnCard == true
         ? peer.hostname
         : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
@@ -368,7 +408,7 @@ class _PeerCardState extends State<_PeerCard>
                     children: [
                       Expanded(
                           child: Row(children: [
-                        getOnline(8, peer.online),
+                        _online(8, peer),
                         Expanded(
                             child: Text(
                           peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
@@ -423,6 +463,7 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   Widget checkBoxOrActionMorePortrait(Peer peer) {
+    if (widget.managed) return _actionMoreWeb(peer);
     final PeerTabModel peerTabModel = Provider.of(context);
     final selected = peerTabModel.isPeerSelected(peer.id);
     if (peerTabModel.multiSelectionMode) {
@@ -460,6 +501,7 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   Widget checkBoxOrActionMoreLandscape(Peer peer, {required bool isTile}) {
+    if (widget.managed) return _actionMoreWeb(peer);
     final PeerTabModel peerTabModel = Provider.of(context);
     final selected = peerTabModel.isPeerSelected(peer.id);
     if (peerTabModel.multiSelectionMode) {
@@ -517,6 +559,7 @@ class _PeerCardState extends State<_PeerCard>
               })));
 
   bool _shouldBuildPasswordIcon(Peer peer) {
+    if (widget.managed) return false;
     if (gFFI.peerTabModel.currentTab != PeerTabIndex.ab.index) return false;
     if (gFFI.abModel.current.isPersonal()) return false;
     return peer.password.isNotEmpty;
@@ -525,16 +568,54 @@ class _PeerCardState extends State<_PeerCard>
   /// Show the peer menu and handle user's choice.
   /// User might remove the peer or send a file to the peer.
   void _showPeerMenu(String id) async {
+    final items = await widget.popupMenuEntryBuilder(context);
+    if (!mounted || items.isEmpty) return;
     await mod_menu.showMenu(
       context: context,
       position: _menuPos,
-      items: await super.widget.popupMenuEntryBuilder(context),
+      items: items,
       elevation: 8,
     );
   }
 
   @override
   bool get wantKeepAlive => true;
+}
+
+/// Native grid/tile/list visuals with account-specific actions only.
+class BkManagedPeerCard extends StatelessWidget {
+  const BkManagedPeerCard({
+    super.key,
+    required this.peer,
+    required this.online,
+    required this.onConnect,
+    required this.menuItems,
+  });
+
+  final Peer peer;
+  final bool? online;
+  final VoidCallback onConnect;
+  final List<MenuEntryBase<String>> Function() menuItems;
+
+  @override
+  Widget build(BuildContext context) => _PeerCard(
+        peer: peer,
+        tab: PeerTabIndex.group,
+        managed: true,
+        managedOnline: online,
+        connect: (_, __) => onConnect(),
+        popupMenuEntryBuilder: (context) async => menuItems()
+            .map((entry) => entry.build(
+                  context,
+                  const MenuConfig(
+                    commonColor: CustomPopupMenuTheme.commonColor,
+                    height: CustomPopupMenuTheme.height,
+                    dividerHeight: CustomPopupMenuTheme.dividerHeight,
+                  ),
+                ))
+            .expand((items) => items)
+            .toList(),
+      );
 }
 
 abstract class BasePeerCard extends StatelessWidget {

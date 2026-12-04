@@ -79,9 +79,9 @@ fn fingerprint(profile: &str, server: &str, origin: &str, key: &sign::PublicKey)
     format!("{:x}", hash.finalize())
 }
 
-/// No IPC or network. Desktop cached settings are only a UI fingerprint, never authority.
+/// Outbound controller context only; the signed server response proves registration.
 pub fn context_json() -> String {
-    match crate::bk_service_settings::cached()
+    match crate::bk_service_settings::cached_account()
         .map_err(|e| anyhow!(e))
         .and_then(|snapshot| Context::from_snapshot(&snapshot))
     {
@@ -188,7 +188,7 @@ impl Drop for ActiveQuery {
 }
 
 async fn query_bound(request: &QueryRequest) -> ResultType<(Vec<bool>, u64)> {
-    let before = crate::bk_service_settings::read().await.map_err(|e| anyhow!(e))?;
+    let before = crate::bk_service_settings::read_account().await.map_err(|e| anyhow!(e))?;
     let context = Context::from_snapshot(&before)?;
     ensure_current_context(&request.context, &context)?;
     if hbb_common::sodiumoxide::init().is_err() {
@@ -203,7 +203,7 @@ async fn query_bound(request: &QueryRequest) -> ResultType<(Vec<bool>, u64)> {
     let values = verify_response(&request.ids, &nonce, &response, &context.key)?;
     // This is local receipt/verification time, never a server-provided last-online time.
     let observed = now_ms();
-    let after = crate::bk_service_settings::read().await.map_err(|e| anyhow!(e))?;
+    let after = crate::bk_service_settings::read_account().await.map_err(|e| anyhow!(e))?;
     if !before.same_route(&after) {
         bail!("Native registration settings changed");
     }
@@ -213,7 +213,7 @@ async fn query_bound(request: &QueryRequest) -> ResultType<(Vec<bool>, u64)> {
 }
 
 fn ensure_current_context(expected: &str, actual: &Context) -> ResultType<()> {
-    let cached = crate::bk_service_settings::cached().map_err(|e| anyhow!(e))?;
+    let cached = crate::bk_service_settings::cached_account().map_err(|e| anyhow!(e))?;
     let cached = Context::from_snapshot(&cached)?;
     if !crate::bk_profiles::is_current()
         || actual.fingerprint != expected

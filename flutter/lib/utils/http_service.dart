@@ -3,6 +3,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
 import '../models/platform_model.dart';
+import '../common/bk_account_response_guard.dart';
+import '../common/bk_remote_native_http_client.dart';
+import '../models/bk_remote_model.dart';
 import 'package:flutter_hbb/common.dart';
 export 'package:http/http.dart' show Response;
 
@@ -16,6 +19,31 @@ class HttpService {
     dynamic body,
   }) async {
     headers ??= {'Content-Type': 'application/json'};
+    // The legacy account panels must not send an old self-hosted token after a
+    // server change. Native manual connections and official accounts keep their path.
+    final authorization = headers.entries
+        .where((entry) => entry.key.toLowerCase() == 'authorization')
+        .map((entry) => entry.value).firstOrNull;
+    final guard = !isWeb && !kIsWeb
+        ? await BkAccountResponseGuard.capture(url, authorization) : null;
+
+    if (guard != null) {
+      await guard.validate();
+      final client = BkRemoteNativeHttpClient(origin: guard.audience, token: guard.token,
+          invoke: bkAccountHttp, allowLegacyPanels: true);
+      try {
+        final request = http.Request(method.name.toUpperCase(), url)
+          ..followRedirects = false
+          ..headers.addAll(headers);
+        if (body != null) {
+          if (body is! String) throw Exception('Invalid team device request');
+          request.body = body;
+        }
+        final response = await http.Response.fromStream(await client.send(request));
+        await guard.beforeReturning(response.statusCode);
+        return response;
+      } finally { client.close(); }
+    }
 
     // Use Rust HTTP implementation for non-web platforms for consistency.
     var useFlutterHttp = (isWeb || kIsWeb);
@@ -116,8 +144,8 @@ class HttpService {
       int statusCode = parsedJson['status_code'];
       return http.Response(body, statusCode, headers: headers);
     } catch (e) {
-      print('Failed to parse response\n$responseJson\nError:\n$e');
-      throw Exception('Failed to parse response.\n$responseJson');
+      debugPrint('Failed to parse HTTP response');
+      throw Exception('The HTTP request failed');
     }
   }
 }

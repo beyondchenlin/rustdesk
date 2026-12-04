@@ -20,11 +20,12 @@ impl LoginConfigHandler {
         self.login_method != LoginMethod::Automatic
     }
 
-    pub(crate) fn get_login_method(&self) -> &'static str {
+    pub(crate) fn get_login_method(&self) -> String {
+        if let Some(account) = &self.bk_account { return account.fork_login_method(); }
         match self.login_method {
             LoginMethod::Automatic => "",
             LoginMethod::RequestApproval => "request-approval",
-        }
+        }.to_owned()
     }
 }
 
@@ -55,6 +56,31 @@ mod tests {
             .login_request()
             .password
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn rejected_account_ticket_never_sends_saved_or_entered_password() {
+        let session = Session::<FlutterHandler>::default();
+        {
+            let mut lc = session.lc.write().unwrap();
+            lc.id = "123456789".to_owned();
+            lc.bk_account = crate::bk_account_connection::claim("bk-account-v1:missing", &lc.id);
+            lc.password = vec![1; 32];
+            lc.config.password = vec![2; 32];
+        }
+        let (mut stream, mut peer) = connection().await;
+        let error = client::handle_login_from_ui(
+            session.lc.clone(), String::new(), String::new(),
+            "synthetic user password".into(), true, &mut Default::default(), &mut stream,
+        ).await;
+        assert!(error.is_err());
+        assert!(peer.next_timeout(50).await.is_none());
+        assert!(session.lc.read().unwrap().get_conn_token().is_none());
+        assert!(!client::handle_hash(
+            session.lc.clone(), "synthetic preset password", Hash::default(),
+            &session, &mut Default::default(), &mut stream,
+        ).await);
+        assert!(peer.next_timeout(50).await.is_none());
     }
 
     #[test]

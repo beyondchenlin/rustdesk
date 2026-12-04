@@ -390,7 +390,17 @@ impl Client {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        let account = interface.get_lch().read().unwrap().bk_account.clone();
+        let started = if let Some(account) = account {
+            account.begin_native().map_err(hbb_common::anyhow::Error::msg)?;
+            let budget = account.native_budget().map_err(hbb_common::anyhow::Error::msg)?;
+            let result = tokio::time::timeout(budget, Self::_start(peer, key, token, conn_type, interface.clone())).await;
+            account.pause_native().map_err(hbb_common::anyhow::Error::msg)?;
+            result.map_err(|_| anyhow!("Account connection network wait exceeded the limit"))?
+        } else {
+            Self::_start(peer, key, token, conn_type, interface.clone()).await
+        };
+        match started {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -400,6 +410,10 @@ impl Client {
                 }
             }
             Ok(x) => {
+                let account = interface.get_lch().read().unwrap().bk_account.clone();
+                if let Some(account) = account {
+                    account.verify_peer(x.0.0.is_secured(), x.0.2.as_deref()).map_err(hbb_common::anyhow::Error::msg)?;
+                }
                 // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
                 if x.2 {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
@@ -2889,6 +2903,7 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    pub(crate) bk_account: Option<Arc<crate::bk_account_connection::Attempt>>,
 }
 
 impl Deref for LoginConfigHandler {
@@ -2959,16 +2974,18 @@ impl LoginConfigHandler {
         }
 
         self.id = id;
+        self.bk_account = crate::bk_account_connection::claim(login_method, &self.id);
         self.conn_type = conn_type;
         self.login_method = Default::default();
-        if !login_method.is_empty() && !self.set_login_method(login_method) {
+        if self.bk_account.is_none() && !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
         let config = self.load_config();
-        self.remember = !config.password.is_empty();
+        self.remember = self.bk_account.is_none() && !config.password.is_empty();
         self.config = config;
+        if self.bk_account.is_some() { self.config.password.clear(); }
 
-        let conn_token = conn_token
+        let conn_token = conn_token.filter(|_| self.bk_account.is_none())
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
             .flatten();
         let mut sid = 0;
@@ -3042,6 +3059,7 @@ impl LoginConfigHandler {
     /// Check if the client should auto login.
     /// Return password if the client should auto login, otherwise return empty string.
     pub fn should_auto_login(&self) -> String {
+        if self.bk_account.is_some() { return String::new(); }
         let l = self.lock_after_session_end.v;
         let a = !self.get_option("auto-login").is_empty();
         let p = self.get_option("os-password");
@@ -3684,7 +3702,7 @@ impl LoginConfigHandler {
         let password0 = config.password.clone();
         let remember = self.remember;
         let hash = self.hash.clone();
-        if remember && !self.skips_saved_password() {
+        if self.bk_account.is_none() && remember && !self.skips_saved_password() {
             // remember is true: use PeerConfig password or ui login
             // not sync shared password to recent
             if !password.is_empty()
@@ -3694,7 +3712,7 @@ impl LoginConfigHandler {
                 config.password = password.clone();
                 log::debug!("remember password of {}", self.id);
             }
-        } else if !self.skips_saved_password() {
+        } else if self.bk_account.is_none() && !self.skips_saved_password() {
             if self.password_source.is_personal_ab(&password) {
                 // sync personal ab password to recent automatically
                 config.password = password.clone();
@@ -3721,7 +3739,7 @@ impl LoginConfigHandler {
         #[cfg(feature = "flutter")]
         {
             // sync connected password to personal ab automatically if it is not shared password
-            if !self.skips_saved_password()
+            if self.bk_account.is_none() && !self.skips_saved_password()
                 && !config.password.is_empty()
                 && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
@@ -3845,7 +3863,7 @@ impl LoginConfigHandler {
         let my_platform = hbb_common::whoami::platform().to_string();
         #[cfg(target_os = "android")]
         let my_platform = "Android".into();
-        let hwid = if self.get_option("trust-this-device") == "Y" {
+        let hwid = if self.bk_account.is_none() && self.get_option("trust-this-device") == "Y" {
             crate::get_hwid()
         } else {
             Bytes::new()
@@ -3952,7 +3970,26 @@ impl LoginConfigHandler {
             .unwrap_or(false)
     }
 
+    pub(crate) fn clear_account_input(&mut self) {
+        if self.bk_account.is_some() {
+            self.password.fill(0);
+            self.password.clear();
+            self.config.password.fill(0);
+            self.config.password.clear();
+            self.hash.challenge.clear();
+        }
+    }
+
+    pub(crate) fn save_account_password(&self) -> Result<(), &'static str> {
+        if let Some(account) = &self.bk_account {
+            account.mark_authenticated()?;
+            account.save_password(&self.hash.salt, &self.password, self.remember)?;
+        }
+        Ok(())
+    }
+
     pub fn get_conn_token(&self) -> Option<String> {
+        if self.bk_account.is_some() { return None; }
         if self.password.is_empty() {
             return None;
         }
@@ -4522,11 +4559,21 @@ pub fn handle_login_error(
     err: &str,
     interface: &impl Interface,
 ) -> bool {
+    let account = lc.read().unwrap().bk_account.clone();
+    if let Some(account) = &account {
+        if matches!(err, LOGIN_MSG_PASSWORD_EMPTY | LOGIN_MSG_PASSWORD_WRONG | LOGIN_MSG_2FA_WRONG | REQUIRE_2FA | LOGIN_MSG_NO_PASSWORD_ACCESS) {
+            if err == LOGIN_MSG_NO_PASSWORD_ACCESS { account.wait_for_approval(); } else { account.wait_for_user(); }
+        }
+    }
     if err == LOGIN_MSG_PASSWORD_EMPTY {
         lc.write().unwrap().password = Default::default();
         interface.msgbox("input-password", "Password Required", "", "");
         true
     } else if err == LOGIN_MSG_PASSWORD_WRONG {
+        let account = lc.read().unwrap().bk_account.clone();
+        if let Some(account) = account {
+            if let Err(error) = account.forget_password() { interface.msgbox("custom-error-bk-account", "Error", error, ""); }
+        }
         lc.write().unwrap().password = Default::default();
         interface.msgbox("re-input-password", err, "Do you want to enter again?", "");
         true
@@ -4658,6 +4705,10 @@ pub async fn handle_hash(
     peer: &mut Stream,
 ) -> bool {
     lc.write().unwrap().hash = hash.clone();
+    let is_account = lc.read().unwrap().bk_account.is_some();
+    if is_account {
+        return handle_account_hash(lc, hash, interface, trust, peer).await;
+    }
     // Take care of password application order
 
     // switch_uuid
@@ -4805,6 +4856,48 @@ pub async fn handle_hash(
     true
 }
 
+async fn handle_account_hash(
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    hash: Hash,
+    interface: &impl Interface,
+    trust: &mut crate::trusted_devices::client::Session,
+    peer: &mut Stream,
+) -> bool {
+    let account = lc.read().unwrap().bk_account.clone();
+    let Some(account) = account else { return false };
+    let remembered = match account.saved_password(&hash.salt) {
+        Ok(password) => password,
+        Err(crate::bk_account_credentials::UNAVAILABLE) => {
+            interface.msgbox("custom-error-bk-account", "Error", crate::bk_account_credentials::UNAVAILABLE, "");
+            None
+        }
+        Err(error) => { interface.on_error(error); return false; }
+    };
+    let mut password = lc.read().unwrap().password.clone();
+    if password.is_empty() {
+        if let Some(saved) = remembered {
+            password = saved;
+            lc.write().unwrap().remember = true;
+        }
+    }
+    lc.write().unwrap().password = password.clone();
+    let response = if password.is_empty() {
+        interface.msgbox("input-password", "Password Required", "", "");
+        Vec::new()
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(&password);
+        hasher.update(&hash.challenge);
+        hasher.finalize().to_vec()
+    };
+    password.fill(0);
+    if let Err(error) = send_login(lc, String::new(), String::new(), response, trust, peer).await {
+        interface.on_error(&error.to_string());
+        return false;
+    }
+    true
+}
+
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
     let access_token = LocalConfig::get_option("access_token");
@@ -4847,12 +4940,23 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    let account = lc.read().unwrap().bk_account.clone();
+    let wait_for_user = password.is_empty();
+    if let Some(account) = &account { account.clone().authorize().await?; }
     let msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
     let msg_out = trust.login(msg_out).await?;
-    peer.send(&msg_out).await
+    if let Some(account) = account {
+        account.begin_native().map_err(hbb_common::anyhow::Error::msg)?;
+        let remaining = account.native_budget().map_err(hbb_common::anyhow::Error::msg)?;
+        tokio::time::timeout(remaining, peer.send(&msg_out)).await??;
+        if wait_for_user { account.wait_for_user(); }
+        Ok(())
+    } else {
+        peer.send(&msg_out).await
+    }
 }
 
 /// Handle login request made from ui.
@@ -4876,7 +4980,7 @@ pub async fn handle_login_from_ui(
 ) -> ResultType<()> {
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
-        if password2.is_empty() {
+        if password2.is_empty() && lc.read().unwrap().bk_account.is_none() {
             password2 = lc.read().unwrap().config.password.clone();
             if !password2.is_empty() {
                 lc.write().unwrap().password_source = Default::default();
@@ -5939,6 +6043,22 @@ mod kx_tests {
         conn.send(&test_delay(1)).await.unwrap();
         let decrypted = matches!(conn.next().await, Some(Ok(b)) if delay_in(&b) == Some(2));
         (seen.await.unwrap(), decrypted)
+    }
+
+    #[tokio::test]
+    async fn account_identity_mismatch_sends_no_application_message_after_real_handshake() {
+        let (rs_pk, rs_sk) = sign::gen_keypair();
+        let (host, signed_id_pk, seen) = controlled_stub(KX_VERSION_LATEST, None, rs_sk).await;
+        let mut conn = connect_tcp(host, 3000).await.unwrap();
+        let actual = Client::secure_connection(PEER_ID, signed_id_pk, &crate::encode64(rs_pk.0), &mut conn).await.unwrap();
+        let actual = actual.unwrap();
+        assert!(conn.is_secured());
+        assert!(crate::bk_account_connection::validate_native_peer(&actual, true, Some(&actual)).is_ok());
+        assert!(crate::bk_account_connection::validate_native_peer(&[0; 32], true, Some(&actual)).is_err());
+        assert!(crate::bk_account_connection::validate_native_peer(&actual, false, Some(&actual)).is_err());
+        drop(conn);
+        let observed = tokio::time::timeout(Duration::from_secs(3), seen).await.unwrap().unwrap();
+        assert!(!observed.decrypted);
     }
 
     #[tokio::test]

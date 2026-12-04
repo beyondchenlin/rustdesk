@@ -1381,7 +1381,7 @@ pub fn session_add(
     );
 
     let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
+    sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
 
     Ok(session)
 }
@@ -2282,20 +2282,112 @@ pub mod sessions {
         }
     }
 
-    #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
-            .write()
-            .unwrap()
-            .entry((session.get_id(), conn_type))
+    // Explicitly attached displays and moved tabs use insert_peer_session_id.
+    // New sessions cannot silently attach a fresh account ticket to an
+    // existing connection, or a manual session to an account connection.
+    fn insert_session_into(
+        table: &mut HashMap<(String, ConnType), FlutterSession>,
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<()> {
+        let key = (session.get_id(), conn_type);
+        if let Some(existing) = table.get(&key) {
+            let requested_account = session.lc.read().unwrap().bk_account.is_some();
+            let existing_account = existing.lc.read().unwrap().bk_account.is_some();
+            if requested_account || existing_account {
+                bail!("Close the existing remote session before connecting again");
+            }
+        }
+        table
+            .entry(key)
             .or_insert(session)
             .ui_handler
             .session_handlers
             .write()
             .unwrap()
             .insert(session_id, Default::default());
+        Ok(())
+    }
+
+    #[inline]
+    pub fn insert_session(
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<()> {
+        insert_session_into(
+            &mut SESSIONS.write().unwrap(),
+            session_id,
+            conn_type,
+            session,
+        )?;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod bk_session_reuse_tests {
+        use super::*;
+
+        fn fixture(peer: &str, managed: bool) -> FlutterSession {
+            let session = Session::<FlutterHandler>::default();
+            {
+                let mut lc = session.lc.write().unwrap();
+                // Initialize through the same public entry point as a real session.
+                // The test process uses a separate synthetic application namespace.
+                lc.initialize(
+                    peer.to_owned(),
+                    ConnType::DEFAULT_CONN,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    if managed { "bk-account-v1:missing" } else { "" },
+                );
+                assert_eq!(lc.get_id(), peer);
+                assert_eq!(lc.bk_account.is_some(), managed);
+            }
+            Arc::new(session)
+        }
+
+        #[test]
+        fn bk_account_and_manual_session_registration_never_mix() {
+            for (old_account, new_account) in
+                [(false, true), (true, false), (true, true), (false, false)]
+            {
+                let mut table = HashMap::new();
+                let peer = "123456789";
+                let old = fixture(peer, old_account);
+                let next = fixture(peer, new_account);
+                let old_ui = uuid::Uuid::new_v4();
+                let new_ui = uuid::Uuid::new_v4();
+                let ty = ConnType::DEFAULT_CONN;
+                insert_session_into(&mut table, old_ui, ty, old.clone()).unwrap();
+                let result = insert_session_into(&mut table, new_ui, ty, next);
+                let allowed = !old_account && !new_account;
+                assert_eq!(result.is_ok(), allowed);
+                let retained = table.get(&(peer.to_owned(), ty)).unwrap();
+                assert!(Arc::ptr_eq(retained, &old));
+                let handlers = retained.ui_handler.session_handlers.read().unwrap();
+                assert!(handlers.contains_key(&old_ui));
+                assert_eq!(handlers.contains_key(&new_ui), allowed);
+            }
+        }
+
+        #[test]
+        fn bk_account_fresh_and_different_peer_registrations_are_independent() {
+            let mut table = HashMap::new();
+            let ty = ConnType::DEFAULT_CONN;
+            for peer in ["123456789", "987654321"] {
+                insert_session_into(
+                    &mut table, uuid::Uuid::new_v4(), ty, fixture(peer, true)
+                ).unwrap();
+            }
+            assert_eq!(table.len(), 2);
+        }
     }
 
     #[inline]

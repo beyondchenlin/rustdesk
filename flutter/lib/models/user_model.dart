@@ -16,6 +16,13 @@ import 'bk_remote_model.dart';
 bool refreshingUser = false;
 
 class UserModel {
+  int _requestGeneration = 0;
+  int? _pendingNativeGeneration;
+  final Expando<int> _managedResponses = Expando<int>();
+  final Expando<int> _responseRequests = Expando<int>();
+  final Expando<String> _responseOrigins = Expando<String>();
+  final Expando<Map<String, dynamic>> _responseUsers = Expando<Map<String, dynamic>>();
+  final RxString logoutStatus = ''.obs;
   final RxString userName = ''.obs;
   final RxString displayName = ''.obs;
   final RxString avatar = ''.obs;
@@ -24,6 +31,8 @@ class UserModel {
   // True when networkError carries a server-reported error rather than a
   // connectivity failure; netWorkErrorWidget hides the network tip then.
   final RxBool networkErrorFromServer = false.obs;
+  // A missing local account endpoint is neither a server nor network failure.
+  final RxBool networkErrorFromLocalConfig = false.obs;
   bool get isLogin => userName.isNotEmpty;
   String get displayNameOrUserName =>
       displayName.value.trim().isEmpty ? userName.value : displayName.value;
@@ -47,12 +56,14 @@ class UserModel {
       // When user name becomes non-empty:
       //  For _updateLocalUserInfo, network error will be set later
       //  For login success, should clear network error
+      networkErrorFromLocalConfig.value = false;
       networkError.value = '';
     });
   }
 
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
+    networkErrorFromLocalConfig.value = false;
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
@@ -62,31 +73,42 @@ class UserModel {
     }
     _updateLocalUserInfo();
     final url = await bind.mainGetApiServer();
-    final body = {
-      'id': await bind.mainGetMyId(),
-      'uuid': await bind.mainGetUuid()
-    };
+    if (url.trim().isEmpty) {
+      if (await _sessionIsCurrent(token, url)) {
+        networkErrorFromLocalConfig.value = true;
+        networkError.value = translate('Configure the account server first');
+      }
+      return;
+    }
     if (!await _sessionIsCurrent(token, url) || refreshingUser) return;
+    int? sessionGeneration;
     try {
       refreshingUser = true;
       final http.Response response;
+      var managed = false;
       try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token'
-            },
-            body: json.encode(body));
+        final auth = isWeb ? <String, dynamic>{'managed': false} : await bkAccountAuth({'op': 'context'});
+        managed = auth['managed'] == true;
+        if (managed) {
+          final result = await bkAccountAuth({'op': 'current_user'});
+          sessionGeneration = result['generation'] as int;
+          response = http.Response(jsonEncode(result['body']), result['status_code'] as int);
+        } else {
+          final body = {'id': await bind.mainGetMyId(), 'uuid': await bind.mainGetUuid()};
+          response = await http.post(Uri.parse('$url/api/currentUser'),
+              headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'},
+              body: json.encode(body));
+        }
       } catch (e) {
         if (await _sessionIsCurrent(token, url)) {
           networkError.value = e.toString();
         }
         rethrow;
       }
-      if (!await _sessionIsCurrent(token, url)) return;
+      if (!await _sessionIsCurrent(token, url, generation: sessionGeneration)) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        await invalidateSession(token, url);
+        await invalidateSession(token, url, generation: sessionGeneration);
         return;
       }
       final data = json.decode(decode_http_response(response));
@@ -100,10 +122,9 @@ class UserModel {
       }
 
       final user = UserPayload.fromJson(data);
-      _parseAndUpdateUser(user);
-      bkRemotePresence.start();
+      _parseAndUpdateUser(user, persist: !managed);
     } catch (e) {
-      if (!await _sessionIsCurrent(token, url)) return;
+      if (!await _sessionIsCurrent(token, url, generation: sessionGeneration)) return;
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
@@ -114,7 +135,7 @@ class UserModel {
       }
     } finally {
       refreshingUser = false;
-      if (await _sessionIsCurrent(token, url)) await updateOtherModels();
+      if (await _sessionIsCurrent(token, url, generation: sessionGeneration)) await updateOtherModels();
     }
   }
 
@@ -126,7 +147,7 @@ class UserModel {
     try {
       return json.decode(userInfo);
     } catch (e) {
-      debugPrint('Failed to get local user info "$userInfo": $e');
+      debugPrint('Failed to decode local user information');
     }
     return null;
   }
@@ -140,22 +161,27 @@ class UserModel {
     }
   }
 
-  Future<bool> _sessionIsCurrent(String token, String origin) async {
+  Future<bool> _sessionIsCurrent(String token, String origin, {int? generation}) async {
     if (token.isEmpty || bind.mainGetLocalOption(key: 'access_token') != token) {
       return false;
     }
     final actual = await bind.mainGetApiServer();
+    if (generation != null) {
+      final auth = await bkAccountAuth({'op': 'context'});
+      if (auth['generation'] != generation || auth['session_bound'] != true) return false;
+    }
     return actual.replaceFirst(RegExp(r'/+$'), '') ==
             origin.replaceFirst(RegExp(r'/+$'), '') &&
         bind.mainGetLocalOption(key: 'access_token') == token;
   }
 
-  Future<void> invalidateSession(String token, String origin) async {
-    if (!await _sessionIsCurrent(token, origin)) return;
+  Future<void> invalidateSession(String token, String origin, {int? generation}) async {
+    if (!await _sessionIsCurrent(token, origin, generation: generation)) return;
     final result = await bkRemoteNative({
       'op': 'clear_session',
       'token': token,
       'audience': origin.replaceFirst(RegExp(r'/+$'), ''),
+      if (generation != null) 'generation': generation,
     });
     // Native invalidation compares the old credentials under the same lock used
     // for login writes. A later login must also keep its newly populated UI.
@@ -163,11 +189,12 @@ class UserModel {
         bind.mainGetLocalOption(key: 'access_token').isNotEmpty) {
       return;
     }
-    bkRemotePresence.stop();
+    _requestGeneration++;
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
     isAdmin.value = false;
+    networkErrorFromLocalConfig.value = false;
     networkError.value = '';
     networkErrorFromServer.value = false;
     // These calls only clear the in-memory view; native invalidation already
@@ -179,7 +206,7 @@ class UserModel {
   }
 
   Future<void> reset({bool resetOther = false}) async {
-    bkRemotePresence.stop();
+    _requestGeneration++;
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {
@@ -190,14 +217,15 @@ class UserModel {
     displayName.value = '';
     avatar.value = '';
     isAdmin.value = false;
+    networkErrorFromLocalConfig.value = false;
   }
 
-  _parseAndUpdateUser(UserPayload user) {
+  _parseAndUpdateUser(UserPayload user, {bool persist = true}) {
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
+    if (persist) bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
     if (isWeb) {
       // ugly here, tmp solution
       bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
@@ -212,24 +240,87 @@ class UserModel {
     ]);
   }
 
+  Future<bool> _clearLogoutView(String token, String origin, {int? generation, bool clearNative = true}) async {
+    if (clearNative && bind.mainGetLocalOption(key: 'access_token') == token && token.isNotEmpty) {
+      await bkRemoteNative({'op': 'clear_session', 'token': token, 'audience': origin,
+        if (generation != null) 'generation': generation});
+    }
+    if (bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return false;
+    userName.value = '';
+    displayName.value = '';
+    avatar.value = '';
+    isAdmin.value = false;
+    networkError.value = '';
+    networkErrorFromLocalConfig.value = false;
+    networkErrorFromServer.value = false;
+    await Future.wait([
+      gFFI.abModel.reset(clearCache: false),
+      gFFI.groupModel.reset(clearCache: false),
+    ]);
+    return true;
+  }
+
   Future<void> logOut({String? apiServer}) async {
+    cancelPendingLogin();
+    final attempt = _requestGeneration;
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    final origin = (apiServer ?? await bind.mainGetApiServer()).replaceFirst(RegExp(r'/+$'), '');
+    if (!isWeb) {
+      int? logoutGeneration;
+      try {
+        final auth = await bkAccountAuth({'op': 'context'});
+        if (auth['managed'] == true) {
+          logoutGeneration = auth['generation'] as int;
+          final result = await bkAccountAuth({'op': 'begin_logout', 'token': token, 'audience': origin,
+            'generation': logoutGeneration});
+          if (result['local_cleared'] != true) return;
+          if (!await _clearLogoutView(token, origin, clearNative: false) || attempt != _requestGeneration) return;
+          logoutStatus.value = translate(result['credential_cleanup_failed'] == true
+              ? 'Signed out locally; saved credential cleanup failed'
+              : 'Signed out locally; server revocation is unconfirmed');
+          BotToast.showText(text: logoutStatus.value);
+          final id = result['request_id'];
+          if (id is String) {
+            for (var poll = 0; poll < 40 && attempt == _requestGeneration; poll++) {
+              await Future<void>.delayed(const Duration(milliseconds: 250));
+              final status = await bkAccountAuth({'op': 'logout_status', 'request_id': id});
+              if (attempt != _requestGeneration) return;
+              if (status['server_revocation_confirmed'] == true) {
+                logoutStatus.value = translate(result['credential_cleanup_failed'] == true
+                    ? 'Server session revoked; saved credential cleanup failed'
+                    : 'Signed out locally and server session revoked');
+                BotToast.showText(text: logoutStatus.value);
+                return;
+              }
+              if (status['pending'] != true) break;
+            }
+          }
+          return;
+        }
+      } catch (_) {
+        var cleared = false;
+        if (attempt != _requestGeneration) return;
+        try { cleared = await _clearLogoutView(token, origin, generation: logoutGeneration); } catch (_) {}
+        if (attempt == _requestGeneration) {
+          logoutStatus.value = translate(cleared
+              ? 'Signed out locally; server revocation is unconfirmed'
+              : 'Local sign-out failed; retry before leaving this controller');
+          BotToast.showText(text: logoutStatus.value);
+        }
+        return;
+      }
+    }
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     try {
-      final url = apiServer ?? await bind.mainGetApiServer();
       final authHeaders = getHttpHeaders();
-      authHeaders['Content-Type'] = "application/json";
-      await http
-          .post(Uri.parse('$url/api/logout'),
-              body: jsonEncode({
-                'id': await bind.mainGetMyId(),
-                'uuid': await bind.mainGetUuid(),
-              }),
-              headers: authHeaders)
-          .timeout(Duration(seconds: 2));
-    } catch (e) {
-      debugPrint("request /api/logout failed: err=$e");
+      authHeaders['Content-Type'] = 'application/json';
+      await http.post(Uri.parse('$origin/api/logout'),
+          body: jsonEncode({'id': await bind.mainGetMyId(), 'uuid': await bind.mainGetUuid()}),
+          headers: authHeaders).timeout(const Duration(seconds: 2));
+    } catch (_) {
+      logoutStatus.value = translate('Signed out locally; server revocation is unconfirmed');
     } finally {
-      await reset(resetOther: true);
+      if (attempt == _requestGeneration) await reset(resetOther: true);
       gFFI.dialogManager.dismissByTag(tag);
     }
   }
@@ -240,8 +331,52 @@ class UserModel {
     if (url.trim().isEmpty) {
       throw RequestException(0, 'Configure the account server first');
     }
+    final requestGeneration = ++_requestGeneration;
+    final auth = isWeb ? <String, dynamic>{'managed': false} : await bkAccountAuth({'op': 'context'});
+    if (requestGeneration != _requestGeneration) {
+      throw RequestException(0, 'The account or server changed');
+    }
+    if (auth['managed'] == true) {
+      final nativeGeneration = auth['generation'];
+      if (nativeGeneration is! int || auth['audience'] != url.replaceFirst(RegExp(r'/+$'), '')) {
+        throw RequestException(0, 'The account or server changed');
+      }
+      _pendingNativeGeneration = nativeGeneration;
+      final result = await bkAccountAuth({
+        'op': 'login', 'generation': nativeGeneration, 'body': loginRequest.toJson(),
+      });
+      if (requestGeneration != _requestGeneration) {
+        throw RequestException(0, 'The account or server changed');
+      }
+      final data = result['body'];
+      if (result['status_code'] != 200 || data is! Map<String, dynamic> || data.containsKey('error')) {
+        throw RequestException(result['status_code'] is int ? result['status_code'] : 0,
+            data is Map && data['error'] is String ? data['error'] : 'The account request failed');
+      }
+      final response = LoginResponse.fromJson(data);
+      _managedResponses[response] = result['generation'] as int;
+      _responseRequests[response] = requestGeneration;
+      _responseOrigins[response] = auth['audience'] as String;
+      if (data['user'] is Map<String, dynamic>) {
+        final user = data['user'] as Map<String, dynamic>;
+        _responseUsers[response] = {for (final key in ['id', 'name', 'display_name', 'avatar', 'status', 'is_admin'])
+          if (user.containsKey(key)) key: user[key]};
+      }
+      return response;
+    }
+    final officialBody = loginRequest.toJson();
+    officialBody['id'] ??= await bind.mainGetMyId();
+    officialBody['uuid'] ??= await bind.mainGetUuid();
+    if (requestGeneration != _requestGeneration ||
+        (await bind.mainGetApiServer()) != url) {
+      throw RequestException(0, 'The account or server changed');
+    }
     final resp = await http.post(Uri.parse('$url/api/login'),
-        body: jsonEncode(loginRequest.toJson()));
+        body: jsonEncode(officialBody));
+    if (requestGeneration != _requestGeneration ||
+        (await bind.mainGetApiServer()) != url) {
+      throw RequestException(0, 'The account or server changed');
+    }
 
     final Map<String, dynamic> body;
     try {
@@ -262,6 +397,46 @@ class UserModel {
     }
 
     return getLoginResponseFromAuthBody(body);
+  }
+
+  void cancelPendingLogin() {
+    _requestGeneration++;
+    final generation = _pendingNativeGeneration;
+    _pendingNativeGeneration = null;
+    if (generation != null) {
+      bkAccountAuth({'op': 'cancel_login', 'generation': generation}).catchError(
+          (_) => <String, dynamic>{});
+    }
+  }
+
+  Future<void> storeLoginResponse(LoginResponse response) async {
+    final token = response.access_token;
+    if (token == null) return;
+    final generation = _managedResponses[response];
+    if (generation != null) {
+      if (_responseRequests[response] != _requestGeneration) {
+        throw RequestException(0, 'The account or server changed');
+      }
+      final checked = await bkAccountAuth({
+        'op': 'commit_login', 'generation': generation, 'token': token,
+        'audience': _responseOrigins[response], 'user': _responseUsers[response] ?? {},
+      });
+      if (_responseRequests[response] != _requestGeneration) {
+        if (checked['current'] == true) {
+          await bkAccountAuth({'op': 'begin_logout', 'token': token,
+            'audience': _responseOrigins[response], 'generation': checked['generation']});
+        }
+        throw RequestException(0, 'The account or server changed');
+      }
+      if (checked['current'] != true) {
+        throw RequestException(0, 'The account or server changed');
+      }
+      _pendingNativeGeneration = null;
+      if (response.user != null) _parseAndUpdateUser(response.user!, persist: false);
+      return;
+    }
+    await bind.mainSetLocalOption(key: 'access_token', value: token);
+    await bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(response.user ?? {}));
   }
 
   LoginResponse getLoginResponseFromAuthBody(Map<String, dynamic> body) {

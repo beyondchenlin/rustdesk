@@ -345,17 +345,24 @@ fn oversized_fixed_and_chunked_responses_are_bounded() {
 
 #[test]
 fn a_nonresponding_server_cannot_hold_the_request_beyond_the_native_timeout() {
-    let (address, _, worker) = fixture(|_, _| thread::sleep(Duration::from_secs(22)));
+    let (finished, waiting) = std::sync::mpsc::channel();
+    let (address, _, worker) = fixture(move |_, _| {
+        let _ = waiting.recv_timeout(REQUEST_TIMEOUT + Duration::from_secs(5));
+    });
     let started = Instant::now();
     let result = execute(
         &request(format!("http://{address}")),
         direct_client(),
         || true,
     );
-    assert!(matches!(result, Err(REQUEST_FAILED)));
-    assert!(started.elapsed() >= Duration::from_secs(18));
-    assert!(started.elapsed() < Duration::from_secs(22));
+    let elapsed = started.elapsed();
+    let _ = finished.send(());
     worker.join().unwrap();
+    assert!(matches!(result, Err(REQUEST_FAILED)));
+    // The peer remains connected without responding until the client deadline.
+    // Allow timer granularity and bounded scheduling delay on the actual host.
+    assert!(elapsed >= REQUEST_TIMEOUT - Duration::from_millis(250));
+    assert!(elapsed < REQUEST_TIMEOUT + Duration::from_secs(3));
 }
 
 #[test]
@@ -454,5 +461,44 @@ fn socks_authentication_refusal_does_not_send_http_or_fall_back_directly() {
         origin.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    worker.join().unwrap();
+}
+
+#[test]
+fn legacy_account_panels_share_only_the_bounded_allowed_routes() {
+    for (method, path, body) in [
+        ("GET", "/api/ab", None),
+        ("GET", "/api/users?current=1&pageSize=100&accessible=&status=1", None),
+        ("POST", "/api/ab/shared/profiles?current=1&pageSize=100", None),
+        ("POST", "/api/ab/peers?current=1&pageSize=100&ab=fixture-guid", None),
+        ("POST", "/api/ab/tags/fixture-guid", None),
+        ("PUT", "/api/ab/peer/update/fixture-guid", Some("{}")),
+        ("DELETE", "/api/ab/peer/fixture-guid", Some("[]")),
+    ] {
+        let mut req=request("https://accounts.invalid".into());
+        req.method=method.into(); req.path=path.into(); req.body=body.map(str::to_owned);
+        assert!(request_url(&req).is_ok(), "{method} {path}");
+    }
+    for (method,path) in [
+        ("GET","/api/admin/users"),("GET","/api/ab/../admin"),("GET","/api/ab#fragment"),
+        ("POST","/api/ab/peer/add/.."),("POST","/api/ab/peer/add/fixture/extra"),
+        ("GET","/api/users?redirect=https://external.invalid"),
+        ("GET","/api/users?current=1&current=2"),("DELETE","/api/users"),
+    ] {
+        let mut req=request("https://accounts.invalid".into());
+        req.method=method.into(); req.path=path.into(); req.body=None;
+        assert!(request_url(&req).is_err(), "{method} {path}");
+    }
+}
+
+#[test]
+fn legacy_panel_redirect_is_returned_without_following_or_reusing_credentials() {
+    let (address, received, worker)=fixture(|stream,_| reply(stream,302,
+        "Location: https://external.invalid/collect\r\n", ""));
+    let mut req=request(format!("http://{address}"));
+    req.path="/api/ab".into();
+    let response=execute(&req,finish_client(Client::builder(),None).unwrap(),||true).unwrap();
+    assert_eq!(response.status_code,302);
+    assert!(received.recv().unwrap().starts_with("GET /api/ab "));
     worker.join().unwrap();
 }

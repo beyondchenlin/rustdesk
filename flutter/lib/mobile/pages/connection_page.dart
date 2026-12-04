@@ -92,7 +92,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
         ])),
         SliverFillRemaining(
           hasScrollBody: true,
-          child: PeerTabPage(),
+          child: PeerTabPage(
+            showMyDevicesTab: !isWeb && !bind.isDisableAccount(),
+          ),
         )
       ],
     ).marginOnly(top: 2, left: 10, right: 10);

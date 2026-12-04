@@ -170,23 +170,19 @@ fn wait_probe(selection: &Selection) -> Result<(), &'static str> {
     }
     Err("The new service did not confirm its server profile")
 }
-fn apply(target: Profile, expected_generation: u64, recover: bool) -> Result<(), &'static str> {
+fn resolve_receiver_intent(installed: bool, running: bool, host: Option<bool>, caller: Option<bool>) -> Result<bool, &'static str> {
+    if installed && !running { return Ok(true); }
+    if running { return host.ok_or("Cannot verify the current receiving service intent"); }
+    host.or(caller).ok_or("Cannot verify the current foreground receiver intent")
+}
+fn apply(target: Profile, expected_generation: u64, recover: bool, caller_intent: Option<bool>) -> Result<(), &'static str> {
     let _lock = SwitchLock::acquire()?;
-    let old = read_selection()?;
+    let mut old = read_selection()?;
     if old.generation != expected_generation {
         return Err("Server profile selection changed; refresh and try again");
     }
-    let pending = if recover {
-        let mut value = old.rolled_back()?;
-        value.phase = Phase::Testing;
-        value.previous = Some(old.active);
-        value.result = "pending".into();
-        value
-    } else {
-        old.begin(target)?
-    };
     let controlled_service = service()?;
-    let was_running = if let Some(service) = controlled_service.as_ref() {
+    let currently_running = if let Some(service) = controlled_service.as_ref() {
         let state = service
             .query_status()
             .map_err(|_| "Cannot query the BK Remote service")?
@@ -198,26 +194,47 @@ fn apply(target: Profile, expected_generation: u64, recover: bool) -> Result<(),
     } else {
         false
     };
-    // Verify protected store access before interrupting a running service.
+    let was_running = if old.phase == Phase::Testing {
+        old.service_was_running.ok_or("The interrupted switch has no verified system service intent")?
+    } else {
+        currently_running
+    };
+    let receiver_stopped = if old.phase == Phase::Testing {
+        old.receiver_stopped.ok_or("The interrupted switch has no verified receiver intent")?
+    } else {
+        // An absent SCM service is not a user's stop decision: portable receivers
+        // can be alive. Prefer their authenticated IPC, then the initialized
+        // caller's captured option when no installed service exists.
+        let reported = if currently_running || controlled_service.is_none() {
+            let runtime = hbb_common::tokio::runtime::Builder::new_current_thread()
+                .enable_all().build()
+                .map_err(|_| "Cannot verify the current receiving service intent")?;
+            runtime.block_on(crate::ipc::bk_receiver_stopped(old.active.namespace(), old.generation)).ok()
+        } else { None };
+        resolve_receiver_intent(controlled_service.is_some(), currently_running, reported, caller_intent)?
+    };
+    old.receiver_stopped = Some(receiver_stopped);
+    old.service_was_running = Some(was_running);
+    let pending = if recover {
+        let mut value = old.rolled_back()?;
+        value.phase = Phase::Testing;
+        value.previous = Some(old.active);
+        value.result = "pending".into();
+        value
+    } else {
+        old.begin(target)?
+    };
+    // Persist both original intents before interrupting any service. If this
+    // process dies after stopping it, recovery can distinguish that temporary
+    // stop from the user's explicit decision to stop receiving connections.
     write_selection(&old)?;
-    if was_running {
-        if let Some(service) = controlled_service.as_ref() {
-            stop_service(service)?;
-        }
-    }
-    if let Err(error) = write_selection(&pending) {
-        // A registry flush can fail after the value was replaced. Restore explicitly.
-        let restored = pending.restore_after_failure(&old)?;
-        write_selection(&restored)?;
-        if was_running {
+    let result = (|| {
+        write_selection(&pending)?;
+        if currently_running {
             if let Some(service) = controlled_service.as_ref() {
-                start_service(service)?;
-                wait_probe(&restored)?;
+                stop_service(service)?;
             }
         }
-        return Err(error);
-    }
-    let result = (|| {
         validate_process()?;
         if was_running {
             if let Some(service) = controlled_service.as_ref() {
@@ -229,7 +246,7 @@ fn apply(target: Profile, expected_generation: u64, recover: bool) -> Result<(),
     })();
     if result.is_err() {
         if let Some(service) = controlled_service.as_ref() {
-            let _ = stop_service(service);
+            stop_service(service)?;
         }
         let restored = pending.restore_after_failure(&old)?;
         write_selection(&restored)?;
@@ -261,7 +278,10 @@ pub(super) fn request_switch(
     } else {
         "--bk-profile-switch"
     };
-    match crate::platform::windows::elevate(&format!("{operation} {} {generation}", target.id())) {
+    let receiver_stopped = crate::bk_manual_trust::receiver_intent(
+        &hbb_common::config::Config::get_options())?;
+    let intent = if receiver_stopped { "stopped" } else { "receiving" };
+    match crate::platform::windows::elevate(&format!("{operation} {} {generation} {intent}", target.id())) {
         Ok(true) => Ok(json!({"restart":"automatic"})),
         _ => {
             let _ = relaunch.kill();
@@ -324,10 +344,16 @@ pub(super) fn dispatch_control_args() -> bool {
         return false;
     }
     let result = match operation.as_str() {
-        "--bk-profile-switch" | "--bk-profile-recover" if args.len() == 3 => {
-            match (Profile::parse(&args[1]), args[2].parse::<u64>()) {
-                (Ok(target), Ok(generation)) => {
-                    apply(target, generation, operation == "--bk-profile-recover")
+        "--bk-profile-switch" | "--bk-profile-recover" if matches!(args.len(), 3 | 4) => {
+            let intent = match args.get(3).map(String::as_str) {
+                None => Ok(None),
+                Some("stopped") => Ok(Some(true)),
+                Some("receiving") => Ok(Some(false)),
+                _ => Err("Invalid receiver intent"),
+            };
+            match (Profile::parse(&args[1]), args[2].parse::<u64>(), intent) {
+                (Ok(target), Ok(generation), Ok(intent)) => {
+                    apply(target, generation, operation == "--bk-profile-recover", intent)
                 }
                 _ => Err("Invalid server profile request"),
             }
@@ -356,4 +382,18 @@ pub(super) fn dispatch_control_args() -> bool {
         std::process::exit(1);
     }
     true
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+    #[test]
+    fn portable_receiver_is_not_inferred_stopped_from_missing_scm_service() {
+        assert_eq!(resolve_receiver_intent(false, false, Some(false), Some(true)), Ok(false));
+        assert_eq!(resolve_receiver_intent(false, false, None, Some(false)), Ok(false));
+        assert_eq!(resolve_receiver_intent(false, false, None, Some(true)), Ok(true));
+        assert!(resolve_receiver_intent(false, false, None, None).is_err());
+        assert!(resolve_receiver_intent(true, true, None, Some(false)).is_err());
+        assert_eq!(resolve_receiver_intent(true, false, Some(false), Some(false)), Ok(true));
+    }
 }

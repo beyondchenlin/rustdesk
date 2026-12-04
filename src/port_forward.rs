@@ -192,10 +192,20 @@ async fn connect_and_login(
     let mut pending_login = None;
 
     let _keep_it = hc_connection(feedback, rendezvous_server, token).await;
+    let account = interface.get_lch().read().unwrap().bk_account.clone();
 
     loop {
+        let account_wait = account.as_ref().map(|a| a.pending_network_wait()).transpose()
+            .map_err(hbb_common::anyhow::Error::msg)?.flatten();
         tokio::select! {
-            res = timeout(READ_TIMEOUT, stream.next()) => match res {
+            _ = tokio::time::sleep(account_wait.unwrap_or(std::time::Duration::from_secs(86400))), if account_wait.is_some() => {
+                if let Some(account) = &account { account.cancel(); }
+                bail!("Account connection network wait exceeded the limit");
+            }
+            res = async {
+                if account.as_ref().is_some_and(|a| a.is_authenticating()) { Ok(stream.next().await) }
+                else { timeout(READ_TIMEOUT, stream.next()).await }
+            } => match res {
                 Err(_) => {
                     bail!("Timeout");
                 }
@@ -250,6 +260,7 @@ async fn connect_and_login(
                         return Ok(None);
                     }
                     Some(Data::Message(msg)) => {
+                        crate::bk_account_connection::authorize_message(&interface.get_lch(), &msg).await?;
                         let msg = trust.outgoing(msg);
                         allow_err!(stream.send(&msg).await);
                     }
@@ -447,10 +458,20 @@ async fn connect_and_login_mux(
     let mut pending_login = None;
 
     let _keep_it = hc_connection(feedback, rendezvous_server, token).await;
+    let account = interface.get_lch().read().unwrap().bk_account.clone();
 
     loop {
+        let account_wait = account.as_ref().map(|a| a.pending_network_wait()).transpose()
+            .map_err(hbb_common::anyhow::Error::msg)?.flatten();
         tokio::select! {
-            res = timeout(READ_TIMEOUT, stream.next()) => match res {
+            _ = tokio::time::sleep(account_wait.unwrap_or(std::time::Duration::from_secs(86400))), if account_wait.is_some() => {
+                if let Some(account) = &account { account.cancel(); }
+                bail!("Account connection network wait exceeded the limit");
+            }
+            res = async {
+                if account.as_ref().is_some_and(|a| a.is_authenticating()) { Ok(stream.next().await) }
+                else { timeout(READ_TIMEOUT, stream.next()).await }
+            } => match res {
                 Err(_) => {
                     bail!("Timeout");
                 }
@@ -506,6 +527,7 @@ async fn connect_and_login_mux(
                         return Ok(None);
                     }
                     Some(Data::Message(msg)) => {
+                        crate::bk_account_connection::authorize_message(&interface.get_lch(), &msg).await?;
                         let msg = trust.outgoing(msg);
                         allow_err!(stream.send(&msg).await);
                     }

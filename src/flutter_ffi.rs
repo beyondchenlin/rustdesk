@@ -2781,6 +2781,12 @@ pub fn main_get_common(key: String) -> String {
     if let Some(request) = key.strip_prefix("bk-remote-account-http:") {
         return crate::bk_account_transport::request(request);
     }
+    if let Some(request) = key.strip_prefix("bk-account-auth:") {
+        return crate::bk_account_auth::request(request);
+    }
+    if let Some(request) = key.strip_prefix("bk-account-connection:") {
+        return crate::bk_account_connection::request(request);
+    }
     if key == "bk-update-channel" {
         return crate::bk_updates::status();
     }
@@ -2865,7 +2871,8 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     if key.starts_with("bk-native-presence:") {
         return SyncReturn(BK_PRESENCE_UNKNOWN.to_owned());
     }
-    if key.starts_with("bk-remote-account-http:") {
+    if key.starts_with("bk-remote-account-http:") || key.starts_with("bk-account-connection:")
+        || key.starts_with("bk-account-auth:") {
         return SyncReturn(serde_json::json!({"ok": false, "error": "Network requests require the asynchronous bridge"}).to_string());
     }
     if let Some(args) = key.strip_prefix("resolve-api-server:") {

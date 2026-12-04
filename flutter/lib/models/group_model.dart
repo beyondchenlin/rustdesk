@@ -38,9 +38,14 @@ class GroupModel {
 
   Future<void> pull({force = true, quiet = false}) async {
     if (bind.isDisableGroupPanel()) return;
+    final api = await bind.mainGetApiServer();
     if (!gFFI.userModel.isLogin || groupLoading.value) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
     if (!force && initialized) return;
+    if (api.trim().isEmpty) {
+      groupLoadError.value = translate('Configure the account server first');
+      return;
+    }
     if (!quiet) {
       groupLoading.value = true;
       groupLoadError.value = "";

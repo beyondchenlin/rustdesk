@@ -65,6 +65,12 @@ struct Selection {
     phase: Phase,
     attempted: bool,
     result: String,
+    #[serde(default)]
+    receiver_stopped: Option<bool>,
+    #[serde(default)]
+    service_was_running: Option<bool>,
+    #[serde(default)]
+    transaction_id: Option<String>,
 }
 
 impl Default for Selection {
@@ -77,6 +83,9 @@ impl Default for Selection {
             phase: Phase::Stable,
             attempted: false,
             result: "unchanged".into(),
+            receiver_stopped: None,
+            service_was_running: None,
+            transaction_id: None,
         }
     }
 }
@@ -115,6 +124,9 @@ impl Selection {
             phase: Phase::Testing,
             attempted: false,
             result: "pending".into(),
+            receiver_stopped: self.receiver_stopped,
+            service_was_running: self.service_was_running,
+            transaction_id: Some(uuid::Uuid::new_v4().to_string()),
         })
     }
     fn restore_after_failure(&self, original: &Self) -> Result<Self, &'static str> {
@@ -124,10 +136,20 @@ impl Selection {
         restored.result = if original.phase == Phase::Stable { "rolled_back" } else { "pending" }.into();
         Ok(restored)
     }
+    fn abort_from(&self, original: &Self, transaction_id: &str) -> Result<Self, &'static str> {
+        if transaction_id.is_empty() || self.transaction_id.as_deref() != Some(transaction_id)
+            || self.phase != Phase::Testing || self.attempted
+            || self.previous != Some(original.active)
+            || original.generation.checked_add(1) != Some(self.generation) {
+            return Err("The server profile transaction changed; abort was refused");
+        }
+        Ok(original.committed())
+    }
     fn committed(&self) -> Self {
         let mut value = self.clone();
         value.phase = Phase::Stable;
         value.attempted = false;
+        value.transaction_id = None;
         value.result = "completed".into();
         value
     }
@@ -145,6 +167,9 @@ impl Selection {
             phase: Phase::Stable,
             attempted: false,
             result: "rolled_back".into(),
+            receiver_stopped: self.receiver_stopped,
+            service_was_running: self.service_was_running,
+            transaction_id: None,
         })
     }
 }
@@ -156,6 +181,34 @@ struct Runtime {
 }
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static PROFILE_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+static ISOLATED_FIXTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn initialize_isolated_fixture() -> Result<(), &'static str> {
+    initialize_isolated_profile(Profile::Bk)
+}
+#[cfg(test)]
+pub(crate) fn initialize_isolated_manual_fixture() -> Result<(), &'static str> {
+    initialize_isolated_profile(Profile::Manual)?;
+    crate::bk_manual_trust::initialize();
+    Ok(())
+}
+#[cfg(test)]
+fn initialize_isolated_profile(profile: Profile) -> Result<(), &'static str> {
+    let _guard = PROFILE_INIT.lock().map_err(|_| "Fixture profile lock failed")?;
+    if !config::APP_NAME.read().map_err(|_| "Fixture namespace is unavailable")?.starts_with("RustDeskV2Test") {
+        return Err("An isolated test application namespace is required");
+    }
+    if RUNTIME.get().is_some() {
+        return if ISOLATED_FIXTURE.load(std::sync::atomic::Ordering::Acquire) && current() == profile { Ok(()) }
+            else { Err("A real profile is already initialized") };
+    }
+    RUNTIME.set(Runtime { selection: Selection { active: profile, ..Default::default() }, base: None, error: None })
+        .map_err(|_| "The fixture profile is already initialized")?;
+    ISOLATED_FIXTURE.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
 
 fn set_runtime(selection: Selection, base: Option<PathBuf>, error: Option<&'static str>) {
     let namespace = selection.active.namespace().to_owned();
@@ -176,6 +229,8 @@ fn set_runtime(selection: Selection, base: Option<PathBuf>, error: Option<&'stat
         }
         if error.is_none() {
             crate::bk_remote::apply_public_server_defaults(current());
+            apply_receiver_intent();
+            crate::bk_manual_trust::initialize();
         }
         if error.is_none() && current() != Profile::Bk && Config::get_id_or(String::new()).is_empty() {
             // Upstream desktop IDs derive from the MAC address. A fresh independent profile
@@ -190,6 +245,17 @@ fn set_runtime(selection: Selection, base: Option<PathBuf>, error: Option<&'stat
         }
         #[cfg(windows)]
         windows::start_generation_watch();
+    }
+}
+
+fn apply_receiver_intent() {
+    let Some(selection) = RUNTIME.get().map(|runtime| &runtime.selection) else { return };
+    let Some(stopped) = selection.receiver_stopped else { return };
+    let generation = selection.generation.to_string();
+    // Apply the captured intent once per switch, never on every ordinary restart.
+    if Config::get_option("bk-receiver-intent-generation") != generation {
+        Config::set_option("stop-service".into(), if stopped { "Y" } else { "" }.into());
+        Config::set_option("bk-receiver-intent-generation".into(), generation);
     }
 }
 
@@ -298,6 +364,10 @@ pub fn initialize_mobile(app_dir: &str) {
 }
 
 fn stored_selection() -> Result<Selection, &'static str> {
+    #[cfg(test)]
+    if ISOLATED_FIXTURE.load(std::sync::atomic::Ordering::Acquire) {
+        return RUNTIME.get().map(|runtime| runtime.selection.clone()).ok_or("Fixture profile is not initialized");
+    }
     #[cfg(windows)]
     {
         return windows::read_selection();
@@ -330,7 +400,7 @@ pub fn is_current() -> bool {
     let Some(runtime) = RUNTIME.get() else {
         return false;
     };
-    if runtime.error.is_some() {
+    if runtime.error.is_some() || !crate::bk_manual_trust::is_current() {
         return false;
     }
     stored_selection()
@@ -347,7 +417,8 @@ pub fn uuid() -> Vec<u8> {
     if original.is_empty() || current() == Profile::Bk {
         return original;
     }
-    scoped_uuid(&original, current())
+    let scoped = scoped_uuid(&original, current());
+    if current() == Profile::Manual { crate::bk_manual_trust::scoped_uuid(&scoped) } else { scoped }
 }
 
 fn scoped_uuid(original: &[u8], profile: Profile) -> Vec<u8> {
@@ -417,9 +488,216 @@ pub fn status() -> Value {
         "rollback_available": selection.map(|x| x.previous.is_some()).unwrap_or(false),
         "rendezvous": Config::get_option("custom-rendezvous-server"),
         "api": Config::get_option("api-server"),
+        "relay": Config::get_option("relay-server"),
+        "public_key": Config::get_option("key"),
+        "defaults": if current()==Profile::Bk {
+            let d=config::DEFAULT_SETTINGS.read().unwrap();
+            json!({"rendezvous":d.get("custom-rendezvous-server"),"api":d.get("api-server"),"relay":d.get("relay-server"),"key":d.get("key")})
+        } else { Value::Null },
         "key_configured": !Config::get_option("key").is_empty(),
         "restart_required": !is_current(),
     })
+}
+
+use std::collections::HashMap;
+static ROUTE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn effective_settings(options: &HashMap<String,String>) -> HashMap<String,String> {
+    let mut next=config::DEFAULT_SETTINGS.read().unwrap().clone();
+    next.extend(options.clone());
+    next.extend(config::OVERWRITE_SETTINGS.read().unwrap().clone());
+    next
+}
+fn field<'a>(map: &'a HashMap<String,String>, name: &str) -> &'a str {
+    map.get(name).map(String::as_str).unwrap_or("")
+}
+fn route_difference(old: &HashMap<String,String>, next: &HashMap<String,String>) -> (bool,bool) {
+    (field(old,"api-server")!=field(next,"api-server"), field(old,"relay-server")!=field(next,"relay-server"))
+}
+pub(crate) fn route_changes(options: &HashMap<String,String>) -> bool {
+    if current()==Profile::Official { return false; }
+    let (api,relay)=route_difference(&Config::get_options(),&effective_settings(options));
+    api || relay
+}
+pub(crate) fn account_route_changes(options: &HashMap<String,String>) -> bool {
+    current()!=Profile::Official && route_difference(&Config::get_options(),&effective_settings(options)).0
+}
+fn validate_routes(api: &str, relay: &str) -> Result<(), &'static str> {
+    if [api,relay].iter().any(|value| value.len()>2048 || value.bytes().any(|b|b<=32 || b==127)) {
+        return Err("The server route configuration is invalid");
+    }
+    if !api.is_empty() {
+        crate::bk_remote::validate_configured_account_origin(api)?;
+    }
+    if !relay.is_empty() {
+        let parsed=url::Url::parse(&format!("tcp://{relay}")).map_err(|_|"The server route configuration is invalid")?;
+        if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some() ||
+            !matches!(parsed.path(),""|"/") || parsed.query().is_some() || parsed.fragment().is_some() ||
+            relay.contains('/') || relay.contains('\\') || relay.contains('@') {
+            return Err("The server route configuration is invalid");
+        }
+    }
+    Ok(())
+}
+pub(crate) fn apply_route_options(options: HashMap<String,String>) -> hbb_common::ResultType<()> {
+    let _mutation=ROUTE_MUTATION.lock().map_err(|_|hbb_common::anyhow::anyhow!("Server profile transaction is unavailable"))?;
+    apply_route_options_locked(options)
+}
+fn apply_route_options_locked(options: HashMap<String,String>) -> hbb_common::ResultType<()> {
+    let old=Config::get_options();
+    let next=effective_settings(&options);
+    if ["custom-rendezvous-server","key"].iter().any(|name|field(&old,name)!=field(&next,name)) {
+        hbb_common::bail!("The identity server and public key require a separate server profile");
+    }
+    validate_routes(field(&next,"api-server"),field(&next,"relay-server"))
+        .map_err(hbb_common::anyhow::Error::msg)?;
+    let (api_changed,_)=route_difference(&old,&next);
+    if api_changed {
+        let _session=crate::bk_remote::ACCOUNT_SESSION_WRITE.lock().map_err(|_|hbb_common::anyhow::anyhow!("The account or server changed"))?;
+        crate::bk_remote::reset_account_locked().map_err(hbb_common::anyhow::Error::msg)?;
+        crate::bk_device_session::clear().map_err(hbb_common::anyhow::Error::msg)?;
+        crate::bk_offline_recovery::clear_pin().map_err(hbb_common::anyhow::Error::msg)?;
+        Config::set_options_checked(options)?;
+    } else {
+        Config::set_options_checked(options)?;
+    }
+    crate::bk_device_session::wake();
+    Ok(())
+}
+
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct BkRouteEdit {
+    generation:u64, id:String, key:String, old_api:String, old_relay:String,
+    api:String, relay:String,
+}
+fn apply_bk_routes_local(edit:&BkRouteEdit) -> Result<(), &'static str> {
+    let _mutation=ROUTE_MUTATION.lock().map_err(|_|"Server profile transaction is unavailable")?;
+    let stored=stored_selection()?;
+    if !is_current() || current()!=Profile::Bk || stored.generation!=edit.generation {
+        return Err("Server profile selection changed; refresh and try again");
+    }
+    let mut options=Config::get_options();
+    if !ready() || field(&options,"custom-rendezvous-server")!=edit.id ||
+        field(&options,"key")!=edit.key || field(&options,"api-server")!=edit.old_api ||
+        field(&options,"relay-server")!=edit.old_relay {
+        return Err("Server profile selection changed; refresh and try again");
+    }
+    validate_routes(&edit.api,&edit.relay)?;
+    if edit.api==edit.old_api && edit.relay==edit.old_relay {return Ok(());}
+    for (name,value) in [("api-server",&edit.api),("relay-server",&edit.relay)] {
+        options.insert(name.into(),value.clone());
+    }
+    apply_route_options_locked(options).map_err(|_|"The server route configuration was not confirmed; reopen settings to recover")
+}
+#[cfg(windows)]
+pub(crate) fn apply_bk_routes_from_ipc(raw:&str)->Result<(), &'static str> {
+    if raw.len()>16384 {return Err("The server route configuration is invalid");}
+    let edit:BkRouteEdit=serde_json::from_str(raw).map_err(|_|"The server route configuration is invalid")?;
+    apply_bk_routes_local(&edit)
+}
+pub(crate) fn apply_bk_routes(generation:u64,id:&str,key:&str,old_api:&str,old_relay:&str,api:&str,relay:&str) -> Result<Value,&'static str> {
+    let _transaction=PROFILE_INIT.lock().map_err(|_|"Server profile transaction is unavailable")?;
+    let stored=stored_selection()?;
+    if !is_current() || current()!=Profile::Bk || stored.generation!=generation {
+        return Err("Server profile selection changed; refresh and try again");
+    }
+    let edit=BkRouteEdit {generation,id:id.into(),key:key.into(),old_api:old_api.into(),old_relay:old_relay.into(),
+        api:api.trim().trim_end_matches('/').into(),relay:relay.trim().into()};
+    validate_routes(&edit.api,&edit.relay)?;
+    #[cfg(windows)]
+    {
+        // Invalidate the controller's old account before any host mutation.
+        // The authenticated host then compares and changes only the two routes,
+        // rather than accepting a potentially stale full settings map.
+        if edit.api!=edit.old_api { crate::bk_remote::reset_for_manual_trust_change()?; }
+        let raw=serde_json::to_string(&edit).map_err(|_|"The server route configuration is invalid")?;
+        let updated=crate::ipc::bk_route_edit(&raw).map_err(|_|"The server route configuration was not confirmed; reopen settings to recover")?;
+        if !updated {
+            if crate::ui_interface::is_installed() {
+                return Err("The native service identity is unavailable; start the service and try again");
+            }
+            apply_bk_routes_local(&edit)?;
+        }
+        crate::ui_interface::refresh_options();
+        let token=hbb_common::config::LocalConfig::get_option("access_token");
+        if edit.api!=edit.old_api && !token.is_empty() &&
+            !crate::bk_service_settings::cached_account().map(|s|crate::bk_account_auth::session_matches(&s,&token)).unwrap_or(false) {
+            crate::bk_remote::reset_for_manual_trust_change()?;
+        }
+    }
+    #[cfg(not(windows))]
+    apply_bk_routes_local(&edit)?;
+    if Config::get_option("api-server")!=edit.api || Config::get_option("relay-server")!=edit.relay ||
+        Config::get_option("custom-rendezvous-server")!=edit.id || Config::get_option("key")!=edit.key {
+        return Err("The server route configuration was not confirmed; reopen settings to recover");
+    }
+    Ok(status())
+}
+
+pub(crate) fn test_account_server(api:&str) -> Result<Value,&'static str> {
+    if !is_current() || current()==Profile::Official { return Err("Server profile selection changed; refresh and try again"); }
+    let api=api.trim().trim_end_matches('/').to_owned();
+    if api.is_empty() { return Err("Configure the account server first"); }
+    validate_routes(&api,"")?;
+    let proxy=Config::get_socks();
+    std::thread::spawn(move || -> Result<Value,&'static str> {
+        use std::io::Read;
+        crate::bk_account_transport::validate_device_route(&api,proxy.is_some())?;
+        let client=crate::bk_account_transport::native_client(&api,&proxy)?;
+        let response=client.get(format!("{api}/api/admin/login-options"))
+            .timeout(std::time::Duration::from_secs(8)).send().map_err(|_|"The account request failed")?;
+        if !response.status().is_success() { return Err("The account request failed"); }
+        let mut body=Vec::new();
+        response.take(65537).read_to_end(&mut body).map_err(|_|"Invalid account server response")?;
+        if body.len()>65536 { return Err("Invalid account server response"); }
+        let data:Value=serde_json::from_slice(&body).map_err(|_|"Invalid account server response")?;
+        if data.get("code").and_then(Value::as_i64)!=Some(0) ||
+            data.pointer("/data/register").and_then(Value::as_bool).is_none() {
+            return Err("Invalid account server response");
+        }
+        Ok(json!({"reachable":true}))
+    }).join().map_err(|_|"The account request failed")?
+}
+
+pub(crate) fn apply_manual_config(
+    generation: u64, id_server: &str, relay_server: &str, api_server: &str, key: &str,
+) -> Result<Value, &'static str> {
+    let _transaction = PROFILE_INIT.lock().map_err(|_| "Server profile transaction is unavailable")?;
+    let runtime = RUNTIME.get().ok_or("Server profile is not initialized")?;
+    let stored = stored_selection()?;
+    if runtime.error.is_some() || current() != Profile::Manual || stored.active != Profile::Manual
+        || stored.phase != Phase::Stable || stored.generation != generation
+        || runtime.selection.generation != generation {
+        return Err("Server profile selection changed; refresh and try again");
+    }
+    let fields = [("custom-rendezvous-server", id_server), ("relay-server", relay_server),
+        ("api-server", api_server), ("key", key)];
+    if id_server.trim().is_empty() || fields.iter().any(|(_, value)|
+        value.len() > 2048 || value.bytes().any(|byte| byte < 32 || byte == 127)) {
+        return Err("The manual server configuration is invalid");
+    }
+    if !key.trim().is_empty() && crate::decode64(key.trim()).map_or(true, |value| value.len() != 32) {
+        return Err("The manual server key is invalid");
+    }
+    validate_routes(api_server.trim().trim_end_matches('/'),relay_server.trim())?;
+    if !crate::bk_manual_trust::is_current() && !crate::bk_manual_trust::needs_recovery() {
+        if fields.iter().all(|(name, value)| Config::get_option(name) == value.trim()) {
+            return Ok(status());
+        }
+        return Err("Restart is required before changing the manual trust environment again");
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut options = crate::ipc::get_options();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mut options = Config::get_options();
+    for (name, value) in fields {
+        if value.trim().is_empty() { options.remove(name); }
+        else { options.insert(name.into(), value.trim().into()); }
+    }
+    crate::ui_interface::try_set_options(options)
+        .map_err(|_| "The manual server configuration was not confirmed; reopen settings to recover")?;
+    Ok(status())
 }
 
 pub fn request_switch(
@@ -427,12 +705,15 @@ pub fn request_switch(
     expected_generation: u64,
     recover: bool,
 ) -> Result<Value, &'static str> {
+    #[cfg(target_os = "android")]
+    let _transaction = PROFILE_INIT.lock().map_err(|_| "Server profile transaction is unavailable")?;
     let target = Profile::parse(target)?;
     let stored = stored_selection()?;
     if stored.generation != expected_generation {
         return Err("Server profile selection changed; refresh and try again");
     }
-    if !recover && stored.phase == Phase::Stable && stored.active == target {
+    if !recover && stored.phase == Phase::Stable && stored.active == target
+        && crate::bk_manual_trust::is_current() {
         return Ok(json!({"restart":"none"}));
     }
     #[cfg(windows)]
@@ -446,15 +727,21 @@ pub fn request_switch(
             .base
             .as_ref()
             .ok_or("Server profile is not initialized")?;
-        let pending = if recover {
-            stored.rolled_back()?
+        let mut pending = if recover {
+            let mut recovery = stored.rolled_back()?;
+            recovery.phase = Phase::Testing;
+            recovery.previous = Some(stored.active);
+            recovery.result = "pending".into();
+            recovery.transaction_id = Some(uuid::Uuid::new_v4().to_string());
+            recovery
         } else {
             stored.begin(target)?
         };
+        pending.receiver_stopped = Some(crate::bk_manual_trust::receiver_intent(&Config::get_options())?);
         std::fs::create_dir_all(profile_dir(base, pending.active))
             .map_err(|_| "Cannot create the server profile directory")?;
         write_mobile_selection(base, &pending)?;
-        return Ok(json!({"restart":"android"}));
+        return Ok(json!({"restart":"android", "transaction_id":pending.transaction_id}));
     }
     #[cfg(not(any(windows, target_os = "android")))]
     {
@@ -463,20 +750,25 @@ pub fn request_switch(
     }
 }
 
-pub fn abort_mobile_switch() -> Result<Value, &'static str> {
+pub fn abort_mobile_switch(transaction_id: &str) -> Result<Value, &'static str> {
     #[cfg(target_os = "android")]
     {
+        let _transaction = PROFILE_INIT.lock().map_err(|_| "Server profile transaction is unavailable")?;
         let runtime = RUNTIME.get().ok_or("Server profile is not initialized")?;
         let base = runtime
             .base
             .as_ref()
             .ok_or("Server profile is not initialized")?;
-        // The original process is still alive: restore its exact generation, without touching data.
-        write_mobile_selection(base, &runtime.selection.committed())?;
+        // Only this process's immediate unconsumed transaction can be aborted.
+        // A delayed UI response must never roll back a newer selection.
+        let pending = read_mobile_selection(base)?;
+        let restored = pending.abort_from(&runtime.selection, transaction_id)?;
+        write_mobile_selection(base, &restored)?;
         return Ok(json!({"restored":true}));
     }
     #[cfg(not(target_os = "android"))]
     {
+        let _ = transaction_id;
         Err("No mobile server profile switch is pending")
     }
 }
@@ -484,6 +776,7 @@ pub fn abort_mobile_switch() -> Result<Value, &'static str> {
 pub fn confirm_mobile_startup() -> Result<Value, &'static str> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        let _transaction = PROFILE_INIT.lock().map_err(|_| "Server profile transaction is unavailable")?;
         let runtime = RUNTIME.get().ok_or("Server profile is not initialized")?;
         if let Some(error) = runtime.error {
             return Err(error);
@@ -523,6 +816,20 @@ pub fn dispatch_control_args() -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn route_only_changes_and_strict_origin_validation() {
+        let old=HashMap::from([("custom-rendezvous-server".into(),"id.example.test:21116".into()),("key".into(),"public-fixture".into()),("api-server".into(),"https://accounts.example.test".into())]);
+        let mut next=old.clone(); next.insert("api-server".into(),"https://new.example.test".into());
+        assert_eq!(route_difference(&old,&next),(true,false));
+        next=old.clone();next.insert("relay-server".into(),"relay.example.test:21117".into());
+        assert_eq!(route_difference(&old,&next),(false,true));
+        assert!(validate_routes("https://accounts.example.test","relay.example.test:21117").is_ok());
+        assert!(validate_routes("","").is_ok());
+        for invalid in ["http://accounts.example.test","https://accounts.example.test/_admin/","https://user:pass@accounts.example.test","https://accounts.example.test/?q=1","https://accounts.example.test/#x","https://rustdesk.com","https://admin.rustdesk.com","https://","https://accounts.example.test/ bad"] {
+            assert!(validate_routes(invalid,"").is_err(),"{invalid}");
+        }
+        assert!(validate_routes("","https://relay.example.test").is_err());
+    }
+    #[test]
     fn profile_names_paths_and_device_identifiers_are_disjoint_and_stable() {
         let root = PathBuf::from("/private/bk");
         assert_eq!(profile_dir(&root, Profile::Bk), root);
@@ -554,6 +861,22 @@ mod tests {
         assert_eq!(pending.committed().generation, pending.generation);
     }
     #[test]
+    fn delayed_mobile_abort_cannot_restore_a_newer_or_started_transaction() {
+        let original = Selection::default();
+        let pending = original.begin(Profile::Official).unwrap();
+        let transaction_id = pending.transaction_id.as_deref().unwrap();
+        assert_eq!(pending.abort_from(&original, transaction_id).unwrap(), original.committed());
+        let retry = original.begin(Profile::Manual).unwrap();
+        assert!(retry.abort_from(&original, transaction_id).is_err());
+        let mut started = pending.clone();
+        started.attempted = true;
+        assert!(started.abort_from(&original, transaction_id).is_err());
+        assert!(pending.committed().abort_from(&original, transaction_id).is_err());
+        let next = pending.committed().begin(Profile::Manual).unwrap();
+        assert!(next.abort_from(&original, transaction_id).is_err());
+        assert!(pending.begin(Profile::Manual).is_err());
+    }
+    #[test]
     fn failed_recovery_never_promotes_an_interrupted_candidate() {
         let initial = Selection::default();
         let interrupted = initial.begin(Profile::Official).unwrap();
@@ -572,6 +895,27 @@ mod tests {
         assert_eq!(restored.phase, Phase::Stable);
         assert_eq!(restored.active, Profile::Official);
         assert_eq!(restored.previous, stable.previous);
+    }
+    #[test]
+    fn switching_and_recovery_preserve_both_receiver_intents() {
+        for stopped in [true, false] {
+            let original = Selection { receiver_stopped: Some(stopped), service_was_running: Some(!stopped), ..Default::default() };
+            let pending = original.begin(Profile::Official).unwrap();
+            assert_eq!(pending.receiver_stopped, Some(stopped));
+            assert_eq!(pending.committed().receiver_stopped, Some(stopped));
+            assert_eq!(pending.rolled_back().unwrap().receiver_stopped, Some(stopped));
+            assert_eq!(pending.restore_after_failure(&original).unwrap().receiver_stopped, Some(stopped));
+            assert_eq!(pending.service_was_running, Some(!stopped));
+            assert_eq!(pending.rolled_back().unwrap().service_was_running, Some(!stopped));
+            assert_eq!(pending.restore_after_failure(&original).unwrap().service_was_running, Some(!stopped));
+        }
+        let mut legacy = serde_json::to_value(Selection::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("receiver_stopped");
+        legacy.as_object_mut().unwrap().remove("service_was_running");
+        legacy.as_object_mut().unwrap().remove("transaction_id");
+        let decoded = Selection::decode(&legacy.to_string()).unwrap();
+        assert_eq!(decoded.receiver_stopped, None);
+        assert_eq!(decoded.service_was_running, None);
     }
     #[test]
     fn malformed_unknown_and_incomplete_selection_records_fail_closed() {

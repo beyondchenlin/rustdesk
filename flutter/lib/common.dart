@@ -39,6 +39,9 @@ import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'models/model.dart';
 import 'models/platform_model.dart';
+import 'models/bk_remote_model.dart';
+import 'common/bk_remote_account_client.dart';
+import 'common/bk_remote_profiles.dart';
 
 import 'package:flutter_hbb/native/win32.dart'
     if (dart.library.html) 'package:flutter_hbb/web/win32.dart';
@@ -2361,35 +2364,40 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         Future.delayed(Duration.zero, () {
           rustDeskWinManager.newFileTransfer(id!,
               loginMethod: loginMethod,
-              password: password, forceRelay: forceRelay);
+              password: password,
+              forceRelay: forceRelay);
         });
         break;
       case UriLinkType.viewCamera:
         Future.delayed(Duration.zero, () {
           rustDeskWinManager.newViewCamera(id!,
               loginMethod: loginMethod,
-              password: password, forceRelay: forceRelay);
+              password: password,
+              forceRelay: forceRelay);
         });
         break;
       case UriLinkType.portForward:
         Future.delayed(Duration.zero, () {
           rustDeskWinManager.newPortForward(id!, false,
               loginMethod: loginMethod,
-              password: password, forceRelay: forceRelay);
+              password: password,
+              forceRelay: forceRelay);
         });
         break;
       case UriLinkType.rdp:
         Future.delayed(Duration.zero, () {
           rustDeskWinManager.newPortForward(id!, true,
               loginMethod: loginMethod,
-              password: password, forceRelay: forceRelay);
+              password: password,
+              forceRelay: forceRelay);
         });
         break;
       case UriLinkType.terminal:
         Future.delayed(Duration.zero, () {
           rustDeskWinManager.newTerminal(id!,
               loginMethod: loginMethod,
-              password: password, forceRelay: forceRelay);
+              password: password,
+              forceRelay: forceRelay);
         });
         break;
     }
@@ -2506,20 +2514,28 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     if (command == '--file-transfer') {
       connect(Get.context!, id,
           loginMethod: loginMethod,
-          isFileTransfer: true, forceRelay: forceRelay, password: password);
+          isFileTransfer: true,
+          forceRelay: forceRelay,
+          password: password);
     } else if (command == '--view-camera') {
       connect(Get.context!, id,
           loginMethod: loginMethod,
-          isViewCamera: true, forceRelay: forceRelay, password: password);
+          isViewCamera: true,
+          forceRelay: forceRelay,
+          password: password);
     } else if (command == '--terminal') {
       connect(Get.context!, id,
           loginMethod: loginMethod,
-          isTerminal: true, forceRelay: forceRelay, password: password);
+          isTerminal: true,
+          forceRelay: forceRelay,
+          password: password);
     } else if (command == '--terminal-admin') {
       setEnvTerminalAdmin();
       connect(Get.context!, id,
           loginMethod: loginMethod,
-          isTerminal: true, forceRelay: forceRelay, password: password);
+          isTerminal: true,
+          forceRelay: forceRelay,
+          password: password);
     } else {
       // Default to remote desktop for '--connect', '--play', or direct connection
       connect(Get.context!, id,
@@ -2608,9 +2624,12 @@ connect(BuildContext context, String id,
     String? password,
     String? connToken,
     bool? isSharedPassword,
-    String loginMethod = ''}) async {
-  if (id == '') return;
-  if (!isDesktop || desktopType == DesktopType.main) {
+    String loginMethod = '',
+    bool Function()? shouldContinue}) async {
+  if (id == '' || shouldContinue?.call() == false) return;
+  // The verified account route is not a replacement for the user's manual ID.
+  if (!loginMethod.startsWith('bk-account') &&
+      (!isDesktop || desktopType == DesktopType.main)) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {
         final idController = Get.find<IDTextEditingController>();
@@ -2625,6 +2644,7 @@ connect(BuildContext context, String id,
   id = id.replaceAll(' ', '');
   final oldId = id;
   id = await bind.mainHandleRelayId(id: id);
+  if (shouldContinue?.call() == false) return;
   forceRelay = id != oldId || forceRelay;
   assert(!(isFileTransfer && isTcpTunneling && isRDP),
       "more than one connect type");
@@ -2759,6 +2779,7 @@ connect(BuildContext context, String id,
     stateGlobal.isInMainPage = false;
   }
 
+  if (shouldContinue != null && !context.mounted) return;
   FocusScopeNode currentFocus = FocusScope.of(context);
   if (!currentFocus.hasPrimaryFocus) {
     currentFocus.unfocus();
@@ -3622,8 +3643,8 @@ Future<bool> setServerConfig(
   List<RxString>? errMsgs,
   ServerConfig config,
 ) async {
-  final profile = jsonDecode(await bind.mainGetCommon(
-      key: 'bk-remote-native:{"op":"profiles"}'));
+  final profile = jsonDecode(
+      await bind.mainGetCommon(key: 'bk-remote-native:{"op":"profiles"}'));
   if (profile is! Map ||
       profile['ok'] != true ||
       profile['data'] is! Map ||
@@ -3674,21 +3695,38 @@ Future<bool> setServerConfig(
       return false;
     }
   }
-  final oldApiServer = await bind.mainGetApiServer();
-
-  // should set one by one
-  await bind.mainSetOption(
-      key: 'custom-rendezvous-server', value: config.idServer);
-  await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
-  await bind.mainSetOption(key: 'api-server', value: config.apiServer);
-  await bind.mainSetOption(key: 'key', value: config.key);
-  final newApiServer = await bind.mainGetApiServer();
-  if (oldApiServer.isNotEmpty &&
-      oldApiServer != newApiServer &&
-      gFFI.userModel.isLogin) {
-    gFFI.userModel.logOut(apiServer: oldApiServer);
+  try {
+    final applied = await bkRemoteNative({
+      'op': 'apply_manual_config',
+      'generation': profile['data']['generation'],
+      'id_server': config.idServer,
+      'relay_server': config.relayServer,
+      'api_server': config.apiServer,
+      'key': config.key,
+    });
+    if (applied['profile'] != 'manual' || applied['generation'] is! int) {
+      throw StateError('The server profile selection could not be read');
+    }
+    if (applied['restart_required'] != true &&
+        profile['data']['api'] != applied['api']) {
+      await gFFI.userModel.reset(resetOther: true);
+    }
+    if (applied['restart_required'] == true) {
+      await BkProfileController(
+        request: bkRemoteNative,
+        restartAndroid: () async =>
+            await platformFFI.invokeMethod('restart_bk_profile') == true,
+      ).switchTo('manual', applied['generation'] as int);
+    }
+    return true;
+  } catch (error) {
+    showToast(translate(error is BkRemoteAccountError
+        ? error.message
+        : error is StateError
+            ? error.message
+            : 'The server profile switch failed'));
+    return false;
   }
-  return true;
 }
 
 ColorFilter? svgColor(Color? color) {
@@ -4082,7 +4120,8 @@ Widget netWorkErrorWidget() {
     mainAxisAlignment: MainAxisAlignment.center,
     crossAxisAlignment: CrossAxisAlignment.center,
     children: [
-      if (!gFFI.userModel.networkErrorFromServer.value)
+      if (!gFFI.userModel.networkErrorFromServer.value &&
+          !gFFI.userModel.networkErrorFromLocalConfig.value)
         Text(translate("network_error_tip")),
       ElevatedButton(
               onPressed: gFFI.userModel.refreshCurrentUser,

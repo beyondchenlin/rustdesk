@@ -58,6 +58,17 @@ pub fn cached() -> Result<Snapshot, &'static str> {
     })
 }
 
+/// The selected controller configuration owns outbound account traffic. Reading it
+/// does not require this computer to run a receiving service or own a device key.
+pub fn cached_account() -> Result<Snapshot, &'static str> {
+    cached()
+}
+
+pub async fn read_account() -> Result<Snapshot, &'static str> {
+    cached_account()
+}
+
+/// Receiving-device operations retain the authenticated service boundary.
 /// No nested runtime and no local fallback. The caller owns the async boundary.
 pub async fn read() -> Result<Snapshot, &'static str> {
     if !crate::bk_profiles::is_current() {

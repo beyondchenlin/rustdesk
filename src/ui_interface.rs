@@ -425,13 +425,22 @@ pub fn set_options(m: HashMap<String, String>) {
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if !crate::trusted_devices::config::changes_authentication(&m) {
+        if !crate::trusted_devices::config::changes_authentication(&m) && !crate::bk_manual_trust::changes(&m) && !crate::bk_profiles::route_changes(&m) {
             *OPTIONS.lock().unwrap() = m.clone();
             hbb_common::allow_err!(ipc::set_options(m));
             return Ok(());
         }
-        ipc::set_options(m.clone())?;
-        *OPTIONS.lock().unwrap() = m;
+        let account_changed=crate::bk_profiles::account_route_changes(&m);
+        ipc::set_options(m)?;
+        *OPTIONS.lock().unwrap() = Config::get_options();
+        if account_changed {
+            // Reject and clear a late login committed against the previous cached
+            // controller origin before its host-confirmed options became visible.
+            let token=LocalConfig::get_option("access_token");
+            if !token.is_empty() && !crate::bk_service_settings::cached_account().map(|s|crate::bk_account_auth::session_matches(&s,&token)).unwrap_or(false) {
+                crate::bk_remote::reset_for_manual_trust_change().map_err(hbb_common::anyhow::Error::msg)?;
+            }
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::trusted_devices::config::set_options(m)?;
@@ -465,7 +474,8 @@ pub fn set_option(key: String, value: String) {
         log::warn!("Server address edits require the manual server profile");
         return;
     }
-    if key == "2fa"
+    if ["custom-rendezvous-server", "api-server", "key"].contains(&key.as_str())
+        || key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
     {

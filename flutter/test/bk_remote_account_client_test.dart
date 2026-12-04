@@ -18,7 +18,8 @@ void main() {
       {BkNativeRequest? native,
       String Function()? currentToken,
       Future<String> Function()? currentOrigin,
-      Future<void> Function()? onUnauthorized}) {
+      Future<void> Function()? onUnauthorized,
+      Future<void> Function()? validateSession}) {
     return BkRemoteAccountClient(
       origin: origin,
       token: token,
@@ -27,9 +28,24 @@ void main() {
       currentOrigin: currentOrigin ?? () async => origin,
       nativeRequest: native ?? (_) async => {'signature': 'device-signature'},
       onUnauthorized: onUnauthorized,
+      validateSession: validateSession,
       client: httpClient,
     );
   }
+
+  test('same-token generation change while a list is in flight rejects the old payload', () async {
+    var generation = 1;
+    var unauthorized = false;
+    final client = create(MockClient((_) async {
+      generation = 2;
+      return http.Response('{"data":[],"total":0}', 200);
+    }), validateSession: () async {
+      if (generation != 1) throw const BkRemoteAccountError('The account or server changed');
+    }, onUnauthorized: () async => unauthorized = true);
+    await expectLater(client.request('/api/bk/v2/devices'), throwsA(isA<BkRemoteAccountError>()));
+    expect(unauthorized, false);
+    client.close();
+  });
 
   test(
       'enrollment and recovery bind the selected device and use no password fields',

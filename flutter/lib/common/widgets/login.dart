@@ -772,6 +772,7 @@ Future<bool?> _openLoginDialog() async {
     });
 
     onDialogCancel() {
+      gFFI.userModel.cancelPendingLogin();
       isInProgress = false;
       close(false);
     }
@@ -782,10 +783,7 @@ Future<bool?> _openLoginDialog() async {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token != null) {
             if (storeIfAccessToken) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
-              await bind.mainSetLocalOption(
-                  key: 'user_info', value: jsonEncode(resp.user ?? {}));
+              await gFFI.userModel.storeLoginResponse(resp);
             }
             if (close != null) {
               close(true);
@@ -848,8 +846,6 @@ Future<bool?> _openLoginDialog() async {
         final resp = await gFFI.userModel.login(LoginRequest(
             username: username.text,
             password: password.text,
-            id: await bind.mainGetMyId(),
-            uuid: await bind.mainGetUuid(),
             autoLogin: true,
             type: HttpType.kAuthReqTypeAccount));
         await handleLoginResponse(resp, true, close);
@@ -1020,12 +1016,21 @@ Future<bool?> verificationCodeDialog(
     UserPayload? user, String? secret, bool isEmailVerification) async {
   var autoLogin = true;
   var isInProgress = false;
+  var isClosed = false;
   String? errorText;
 
   final code = TextEditingController();
 
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
+    void onCancel() {
+      if (isClosed) return;
+      isClosed = true;
+      gFFI.userModel.cancelPendingLogin();
+      close(false);
+    }
+
     void onVerify() async {
+      if (isClosed || isInProgress) return;
       setState(() => isInProgress = true);
 
       try {
@@ -1034,16 +1039,16 @@ Future<bool?> verificationCodeDialog(
             tfaCode: isEmailVerification ? null : code.text,
             secret: secret,
             username: user?.name,
-            id: await bind.mainGetMyId(),
-            uuid: await bind.mainGetUuid(),
             autoLogin: autoLogin,
             type: HttpType.kAuthReqTypeEmailCode));
+        if (isClosed) return;
 
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
             if (resp.access_token != null) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
+              await gFFI.userModel.storeLoginResponse(resp);
+              if (isClosed) return;
+              isClosed = true;
               close(true);
               return;
             }
@@ -1053,12 +1058,14 @@ Future<bool?> verificationCodeDialog(
             break;
         }
       } on RequestException catch (err) {
+        if (isClosed) return;
         errorText = translate(err.cause);
       } catch (err) {
+        if (isClosed) return;
         errorText = "Unknown Error: $err";
       }
 
-      setState(() => isInProgress = false);
+      if (!isClosed) setState(() => isInProgress = false);
     }
 
     final codeField = isEmailVerification
@@ -1111,12 +1118,17 @@ Future<bool?> verificationCodeDialog(
             if (isInProgress) const LinearProgressIndicator(),
           ],
         ),
-        onCancel: close,
+        onCancel: onCancel,
         onSubmit: getOnSubmit(),
         actions: [
-          dialogButton("Cancel", onPressed: close, isOutline: true),
+          dialogButton("Cancel", onPressed: onCancel, isOutline: true),
           dialogButton("Verify", onPressed: getOnSubmit()),
         ]);
+  }).whenComplete(() {
+    if (!isClosed) {
+      isClosed = true;
+      gFFI.userModel.cancelPendingLogin();
+    }
   });
   // For verification code, desktop update other models in login dialog, mobile need to close login dialog first,
   // otherwise the soft keyboard will jump out on each key press, so mobile update in verification code dialog.

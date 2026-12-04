@@ -308,6 +308,7 @@ impl RendezvousMediator {
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         MANUAL_RESTART_NOTIFY.notify_waiters();
+        crate::bk_device_session::wake();
         log::info!("server restart");
     }
 
@@ -318,6 +319,7 @@ impl RendezvousMediator {
                 sleep(1.).await;
             }
         }
+        crate::bk_device_session::start();
         crate::hbbs_http::sync::start();
         #[cfg(target_os = "windows")]
         if crate::platform::is_installed() && crate::is_server() {

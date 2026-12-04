@@ -22,6 +22,13 @@ pub use self::rendezvous_mediator::*;
 /// cbindgen:ignore
 pub mod common;
 mod bk_remote;
+mod bk_offline_recovery;
+mod bk_device_cache;
+mod bk_account_connection;
+mod bk_account_credentials;
+pub mod bk_device_session;
+mod bk_manual_trust;
+pub mod bk_account_auth;
 mod bk_account_transport;
 mod bk_service_settings;
 mod bk_presence;

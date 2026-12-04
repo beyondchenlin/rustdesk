@@ -22,8 +22,9 @@ class BkRemoteAccountClient {
   final Future<String> Function() currentOrigin;
   final BkNativeRequest nativeRequest;
   final Future<void> Function()? onUnauthorized;
+  final Future<void> Function()? validateSession;
   final http.Client _http;
-  static const _timeout = Duration(seconds: 20);
+  static const _timeout = Duration(seconds: 10);
   static const _maxResponseBytes = 1024 * 1024;
 
   BkRemoteAccountClient({
@@ -34,6 +35,7 @@ class BkRemoteAccountClient {
     required this.currentOrigin,
     required this.nativeRequest,
     this.onUnauthorized,
+    this.validateSession,
     http.Client? client,
   }) : _http = client ?? http.Client() {
     final uri = Uri.tryParse(origin);
@@ -60,6 +62,7 @@ class BkRemoteAccountClient {
         (await currentOrigin()).replaceFirst(RegExp(r'/+$'), '');
     // Resolving the native origin yields: a different login can complete while
     // it is in flight, so both identity dimensions must be checked afterwards.
+    await validateSession?.call();
     if (currentToken() != token || actualOrigin != origin) {
       throw const BkRemoteAccountError('The account or server changed');
     }
@@ -68,7 +71,7 @@ class BkRemoteAccountClient {
   Future<Map<String, dynamic>> request(String path,
       {Map<String, dynamic>? body}) async {
     await checkSession();
-    if (!path.startsWith('/api/bk/devices')) {
+    if (!path.startsWith('/api/bk/devices') && !path.startsWith('/api/bk/v2/')) {
       throw const BkRemoteAccountError('Invalid team device request');
     }
     final request =
@@ -78,6 +81,7 @@ class BkRemoteAccountClient {
             'Authorization': 'Bearer $token',
             'Content-Type': 'application/json',
             'Accept': 'application/json',
+            if (path.startsWith('/api/bk/v2/')) 'X-BK-Protocol-Version': '2',
           });
     if (body != null) request.body = jsonEncode(body);
     try {
@@ -97,11 +101,27 @@ class BkRemoteAccountClient {
       await checkSession();
       if (response.statusCode < 200 || response.statusCode >= 300) {
         if (response.statusCode == 401) await onUnauthorized?.call();
-        final message = switch (response.statusCode) {
+        String? code;
+        try {
+          final failure = jsonDecode(utf8.decode(bytes));
+          if (failure is Map && failure['error_code'] is String) code = failure['error_code'];
+        } catch (_) {}
+        final knownError = switch (code) {
+          'upgrade_required' => 'Upgrade the client to use this account service',
+          'version_conflict' => 'Device state changed; refresh and try again',
+          'identity_mismatch' => 'Device identity conflicts with an existing registration',
+          'recovery_required' => 'Independent device recovery approval is required',
+          'native_registration_pending' => 'Start the receiving service and wait for trusted native registration',
+          'request_expired' => 'The request expired; try again',
+          'domain_unavailable' => 'The trusted service domain is unavailable',
+          _ => null,
+        };
+        final message = knownError ?? switch (response.statusCode) {
           401 => 'Sign in again to manage team devices',
           403 => 'Device registration or permission is required',
           409 => 'Device identity conflicts with an existing registration',
           410 => 'The enrollment challenge expired',
+          426 => 'Upgrade the client to use this account service',
           503 => 'Device identity verification is unavailable',
           _ => 'The team device request failed',
         };

@@ -120,10 +120,15 @@ class AbModel {
   Future<void> pullAb(
       {required ForcePullAb? force, required bool quiet}) async {
     if (bind.isDisableAb()) return;
+    final api = await bind.mainGetApiServer();
     if (!gFFI.userModel.isLogin) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
     if (_pulling) return;
     if (force == null && _pulledOnce) {
+      return;
+    }
+    if (api.trim().isEmpty) {
+      _setListPullError('Configure the account server first', quiet: quiet);
       return;
     }
     _pulling = true;

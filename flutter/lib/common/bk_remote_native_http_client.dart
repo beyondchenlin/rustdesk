@@ -10,6 +10,7 @@ class BkRemoteNativeHttpClient extends http.BaseClient {
   final String origin;
   final String token;
   final BkNativeRequest invoke;
+  final bool allowLegacyPanels;
   bool _closed = false;
   static const _maxRequestBytes = 16 * 1024;
   static const _maxResponseBytes = 1024 * 1024;
@@ -18,16 +19,22 @@ class BkRemoteNativeHttpClient extends http.BaseClient {
     required this.origin,
     required this.token,
     required this.invoke,
+    this.allowLegacyPanels = false,
   });
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final url = request.url.toString();
+    final legacyPanel = allowLegacyPanels && url.startsWith('$origin/api/') &&
+        (request.url.path == Uri.parse(origin).path + '/api/ab' ||
+         url.startsWith('$origin/api/ab/') ||
+         const ['/api/peers', '/api/users', '/api/device-group/accessible']
+             .any((path) => request.url.path == Uri.parse(origin).path + path));
     if (_closed ||
         request.followRedirects ||
-        !url.startsWith('$origin/api/bk/devices') ||
+        !(url.startsWith('$origin/api/bk/devices') || url.startsWith('$origin/api/bk/v2/') || legacyPanel) ||
         request.headers['Authorization'] != 'Bearer $token' ||
-        !['GET', 'POST'].contains(request.method)) {
+        !(legacyPanel ? ['GET', 'POST', 'PUT', 'DELETE'] : ['GET', 'POST']).contains(request.method)) {
       throw const BkRemoteAccountError('Invalid team device request');
     }
     final bytes = <int>[];

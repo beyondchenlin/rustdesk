@@ -1304,7 +1304,11 @@ pub fn get_api_server(api: String, custom: String) -> String {
     if Config::no_register_device() {
         return "".to_owned();
     }
-    let mut res = get_api_server_(api, custom);
+    normalize_api_server(get_api_server_(api, custom))
+}
+
+/// Normalize the explicit endpoint without checking live profile or account state.
+pub(crate) fn normalize_api_server(mut res: String) -> String {
     if res.ends_with('/') {
         res.pop();
     }

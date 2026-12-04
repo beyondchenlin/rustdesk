@@ -225,9 +225,18 @@ pub(super) fn change<T>(affected: bool, apply: impl FnOnce() -> ResultType<T>) -
 }
 
 pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
+    if crate::bk_manual_trust::changes(&options) {
+        return change(true, || crate::bk_manual_trust::apply_options(options));
+    }
     policy::change_options(effective_options(options.clone()), || {
-        Config::set_options(options);
-        Ok(())
+        if crate::bk_profiles::route_changes(&options) {
+            crate::bk_profiles::apply_route_options(options)
+        } else if crate::bk_profiles::current() == crate::bk_profiles::Profile::Manual {
+            crate::bk_manual_trust::apply_options(options)
+        } else {
+            Config::set_options(options);
+            Ok(())
+        }
     })
 }
 

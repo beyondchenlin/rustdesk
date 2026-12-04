@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/bk_account_desktop_session_guard.dart';
+import 'package:flutter_hbb/common/bk_remote_account_client.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 
@@ -258,6 +260,29 @@ class RustDeskMultiWindowManager {
     // separate window for file transfer is not supported
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
+
+    if (type == WindowType.RemoteDesktop &&
+        loginMethod.startsWith('bk-account')) {
+      // Do not activate an existing native session with the same peer ID.
+      // A new account request needs a new, separately authorized connection.
+      await ensureBkDesktopPeerAvailable(
+        peerId: remoteId,
+        windows: List<int>.of(windows, growable: false),
+        readRemoteList: (windowId) => DesktopMultiWindow.invokeMethod(
+            windowId, kWindowEventGetRemoteList, null),
+      );
+      if (openInTabs && windows.isNotEmpty) {
+        final result = await call(type, methodName, msg);
+        // The receiving tab checks again to cover a concurrent tab creation.
+        if (result.result != true) {
+          throw const BkRemoteAccountError(bkExistingSessionMessage);
+        }
+        return result;
+      }
+      final windowId = await newSessionWindow(
+          type, remoteId, msg, windows, false);
+      return MultiWindowCallResult(windowId, null);
+    }
 
     if (windows.length > 1 || !openInTabs) {
       for (final windowId in windows) {

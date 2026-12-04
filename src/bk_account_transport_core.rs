@@ -6,7 +6,7 @@ use std::{collections::HashSet, io::Read, time::Duration};
 pub const MAX_BRIDGE_BYTES: usize = 64 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const INVALID_REQUEST: &str = "Invalid team device request";
 pub const INVALID_RESPONSE: &str = "Invalid account server response";
 pub const REQUEST_FAILED: &str = "The team device request failed";
@@ -34,6 +34,41 @@ pub fn parse_request(raw: &str) -> Result<AccountRequest, &'static str> {
     let request: AccountRequest = serde_json::from_str(raw).map_err(|_| INVALID_REQUEST)?;
     request_url(&request)?;
     Ok(request)
+}
+
+fn legacy_panel_request(path: &str, query: Option<&str>, method: &str, body: Option<&str>) -> bool {
+    let segment = |value: &str| !value.is_empty() && value.len() <= 128
+        && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
+    let dynamic = |prefix: &str| path.strip_prefix(prefix).is_some_and(segment);
+    let allowed = match method {
+        "GET" => matches!(path, "/api/ab" | "/api/peers" | "/api/users" | "/api/device-group/accessible"),
+        "POST" => matches!(path, "/api/ab" | "/api/ab/settings" | "/api/ab/personal"
+            | "/api/ab/shared/profiles" | "/api/ab/peers")
+            || dynamic("/api/ab/tags/") || dynamic("/api/ab/peer/add/") || dynamic("/api/ab/tag/add/"),
+        "PUT" => dynamic("/api/ab/peer/update/") || dynamic("/api/ab/tag/rename/") || dynamic("/api/ab/tag/update/"),
+        "DELETE" => dynamic("/api/ab/peer/") || dynamic("/api/ab/tag/"),
+        _ => false,
+    };
+    if !allowed || (method == "GET" && body.is_some()) { return false; }
+    if let Some(body) = body {
+        if body.len() > MAX_REQUEST_BYTES || (!body.is_empty() && !serde_json::from_str::<serde_json::Value>(body)
+            .map(|value| value.is_object() || value.is_array()).unwrap_or(false)) { return false; }
+    }
+    if let Some(query) = query {
+        let mut names = HashSet::new();
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if !names.insert(key.to_string()) { return false; }
+            let valid = match key.as_ref() {
+                "current" | "pageSize" => value.parse::<u32>().is_ok_and(|n| n > 0 && n <= 100_000),
+                "accessible" => value.is_empty(),
+                "status" => value == "1",
+                "ab" => segment(&value),
+                _ => false,
+            };
+            if !valid { return false; }
+        }
+    }
+    true
 }
 
 fn request_url(request: &AccountRequest) -> Result<url::Url, &'static str> {
@@ -68,10 +103,19 @@ fn request_url(request: &AccountRequest) -> Result<url::Url, &'static str> {
         });
     let method = request.method.as_str();
     match method {
-        "GET" if path == "/api/bk/devices" && request.body.is_none() => {
+        "GET"
+            if matches!(path, "/api/bk/devices" | "/api/bk/v2/devices")
+                && request.body.is_none() => {
             if let Some(query) = query {
                 let mut names = HashSet::new();
                 for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                    if path == "/api/bk/v2/devices" && key == "service_domain_id" {
+                        if !names.insert(key.to_string()) || value.is_empty() || value.len() > 128
+                            || !value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) {
+                            return Err(INVALID_REQUEST);
+                        }
+                        continue;
+                    }
                     if !names.insert(key.to_string())
                         || !matches!(key.as_ref(), "page" | "pageSize")
                         || value.is_empty()
@@ -87,6 +131,7 @@ fn request_url(request: &AccountRequest) -> Result<url::Url, &'static str> {
                 }
             }
         }
+        "GET" if path == "/api/bk/v2/capabilities" && query.is_none() && request.body.is_none() => {}
         "POST"
             if query.is_none()
                 && matches!(
@@ -99,6 +144,16 @@ fn request_url(request: &AccountRequest) -> Result<url::Url, &'static str> {
                         | "/api/bk/devices/release"
                         | "/api/bk/devices/presence"
                         | "/api/bk/devices/grants"
+                        | "/api/bk/v2/devices/enrollment-tokens"
+                        | "/api/bk/v2/devices/challenges"
+                        | "/api/bk/v2/devices/enroll"
+                        | "/api/bk/v2/devices/resolve"
+                        | "/api/bk/v2/devices/authorize"
+                        | "/api/bk/v2/devices/pause"
+                        | "/api/bk/v2/devices/release"
+                        | "/api/bk/v2/devices/grants"
+                        | "/api/bk/v2/devices/grant-status"
+                        | "/api/bk/v2/devices/rename"
                 ) =>
         {
             let body = request.body.as_deref().ok_or(INVALID_REQUEST)?;
@@ -112,6 +167,7 @@ fn request_url(request: &AccountRequest) -> Result<url::Url, &'static str> {
                 return Err(INVALID_REQUEST);
             }
         }
+        _ if legacy_panel_request(path, query, method, request.body.as_deref()) => {},
         _ => return Err(INVALID_REQUEST),
     }
     url::Url::parse(&format!("{}{}", request.audience, request.path)).map_err(|_| INVALID_REQUEST)
@@ -186,6 +242,9 @@ pub fn execute(
         .bearer_auth(&request.token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "application/json");
+    if request.path.starts_with("/api/bk/v2/") {
+        outgoing = outgoing.header("X-BK-Protocol-Version", "2");
+    }
     if let Some(body) = &request.body {
         outgoing = outgoing.body(body.clone());
     }

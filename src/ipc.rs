@@ -1017,6 +1017,20 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
             Some(value) => {
                 #[cfg(windows)]
+                if name == "bk-profile-routes" {
+                    // Main-pipe peer authentication precedes this handler.
+                    // The native host performs a compare-and-set on route fields only.
+                    let _chk=CheckIfRestart::new();
+                    let _nat=CheckTestNatType::new();
+                    let result=crate::trusted_devices::config::update(move || {
+                        crate::bk_profiles::apply_bk_routes_from_ipc(&value)
+                            .map_err(hbb_common::anyhow::Error::msg)
+                    }).await;
+                    let response=if result.is_ok() { "ok" } else { "rejected" };
+                    allow_err!(stream.send(&Data::Config((name,Some(response.into())))).await);
+                    return;
+                }
+                #[cfg(windows)]
                 if name == "bk-enrollment" {
                     // This branch runs only after the existing main-pipe peer authentication.
                     // The payload carries a bearer digest, never the bearer or any private key.
@@ -1569,6 +1583,20 @@ fn user_main_ipc_server_uid() -> ResultType<u32> {
 }
 
 #[cfg(windows)]
+#[tokio::main(flavor="current_thread")]
+pub async fn bk_route_edit(raw:&str)->ResultType<bool> {
+    let Ok(mut c)=connect(1500,"").await else { return Ok(false); };
+    c.send(&Data::Config(("bk-profile-routes".into(),Some(raw.to_owned())))).await?;
+    match c.next_timeout(10_000).await? {
+        Some(Data::Config((name,Some(value)))) if name=="bk-profile-routes" && value=="ok" => {
+            sync_security_config_from_server(&mut c).await?;
+            Ok(true)
+        }
+        _ => bail!("The host did not confirm the server route configuration"),
+    }
+}
+
+#[cfg(windows)]
 pub async fn bk_enrollment_request(request: &str, session_hash: &str) -> ResultType<String> {
     let mut connection = connect(1500, "").await?;
     let value = serde_json::to_string(&(request, session_hash))?;
@@ -1592,6 +1620,36 @@ pub async fn bk_profile_probe(namespace: &str, generation: u64) -> ResultType<bo
     let expected = format!("{}:{}", namespace, generation);
     Ok(matches!(connection.next_timeout(800).await?,
         Some(Data::Config((name, Some(value)))) if name == "bk-profile" && value == expected))
+}
+
+#[cfg(windows)]
+pub(crate) async fn bk_receiver_stopped(namespace: &str, generation: u64) -> ResultType<bool> {
+    // The elevated profile transaction runs before global profile initialization.
+    // Use an explicit known namespace and the same authenticated host connection.
+    if !["BK Remote", "BK Remote Public", "BK Remote Manual"].contains(&namespace) {
+        bail!("Unknown receiving service namespace");
+    }
+    let path = format!(r"\\.\pipe\{}\query", namespace);
+    let stream = timeout(800, ipc_windows::connect(&path, "")).await??;
+    let mut connection = ConnectionTmpl::new(stream);
+    let expected = format!("{}:{}", namespace, generation);
+    connection.send(&Data::Config(("bk-profile".into(), None))).await?;
+    if !matches!(connection.next_timeout(800).await?,
+        Some(Data::Config((name, Some(value)))) if name == "bk-profile" && value == expected) {
+        bail!("The receiving service profile changed");
+    }
+    connection.send(&Data::Options(None)).await?;
+    let stopped = match connection.next_timeout(800).await? {
+        Some(Data::Options(Some(options))) => crate::bk_manual_trust::receiver_intent(&options)
+            .map_err(hbb_common::anyhow::Error::msg)?,
+        _ => bail!("The receiving service did not provide its current state"),
+    };
+    connection.send(&Data::Config(("bk-profile".into(), None))).await?;
+    if !matches!(connection.next_timeout(800).await?,
+        Some(Data::Config((name, Some(value)))) if name == "bk-profile" && value == expected) {
+        bail!("The receiving service profile changed");
+    }
+    Ok(stopped)
 }
 
 pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmpl<ConnClient>> {
@@ -2098,29 +2156,53 @@ pub fn set_option(key: &str, value: &str) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
+pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
     let _nat = CheckTestNatType::new();
-    let affected = crate::trusted_devices::config::changes_authentication(&value);
+    let manual = crate::bk_profiles::current() == crate::bk_profiles::Profile::Manual;
+    if manual { crate::bk_manual_trust::preserve_private_options(&mut value); }
+    let trust_changed = crate::bk_manual_trust::changes(&value);
+    let route_changed=crate::bk_profiles::route_changes(&value);
+    let account_changed=crate::bk_profiles::account_route_changes(&value);
+    let affected = crate::trusted_devices::config::changes_authentication(&value) || trust_changed || route_changed;
     let connection = connect(1000, "").await;
-    if affected && connection.is_err() {
-        bail!("The host is unavailable; authentication settings were not changed");
+    let manual_host = cfg!(windows) && manual && connection.is_ok();
+    let confirmed = affected || manual_host;
+    if connection.is_err() {
+        if (trust_changed || route_changed) && !crate::ui_interface::is_installed() {
+            crate::trusted_devices::config::set_options(value)?;
+            return Ok(());
+        }
+        if affected {
+            bail!("The host is unavailable; authentication settings were not changed");
+        }
+    }
+    if trust_changed || account_changed {
+        crate::bk_remote::reset_for_manual_trust_change().map_err(hbb_common::anyhow::Error::msg)?;
     }
     if let Ok(mut c) = connection {
         c.send(&Data::Options(Some(value.clone()))).await?;
         // do not put below before connect, because we need to check should_exit
-        match c.next_timeout(1000).await {
+        match c.next_timeout(if trust_changed || route_changed { 10_000 } else { 1000 }).await {
             #[cfg(target_os = "windows")]
-            Ok(Some(Data::Options(None))) if affected => {
+            Ok(Some(Data::Options(None))) if confirmed => {
                 sync_security_config_from_server(&mut c).await?;
             }
             Ok(Some(Data::Options(None))) => {}
             Ok(Some(Data::SecurityConfigError(error))) => bail!(error),
-            Err(error) if affected => return Err(error),
-            _ if affected => bail!("The host did not confirm the configuration update"),
+            Err(error) if confirmed => return Err(error),
+            _ if confirmed => bail!("The host did not confirm the configuration update"),
             _ => {}
         }
     }
-    Config::set_options(value);
+    if trust_changed || manual_host || (cfg!(windows) && route_changed) {
+        if trust_changed { crate::bk_manual_trust::isolate_local_peer_views(); }
+        // The host's verified Config2 includes its newly generated trust realm.
+        // Do not overwrite it with the caller's pre-transition options snapshot.
+        #[cfg(not(target_os = "windows"))]
+        bail!("Restart is required to synchronize the new trust environment");
+    } else {
+        Config::set_options(value);
+    }
     Ok(())
 }
 

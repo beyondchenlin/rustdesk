@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
+import 'package:flutter_hbb/common/widgets/bk_remote_devices_page.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/my_group.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
@@ -27,7 +29,9 @@ import '../../common.dart';
 import '../../models/platform_model.dart';
 
 class PeerTabPage extends StatefulWidget {
-  const PeerTabPage({Key? key}) : super(key: key);
+  const PeerTabPage({Key? key, this.showMyDevicesTab = false})
+      : super(key: key);
+  final bool showMyDevicesTab;
   @override
   State<PeerTabPage> createState() => _PeerTabPageState();
 }
@@ -68,6 +72,33 @@ class _PeerTabPageState extends State<PeerTabPage>
       ({dynamic hint}) => gFFI.groupModel.pull(force: hint == null),
     ),
   ];
+  bool _myDevicesSelected = false;
+  StreamSubscription<String>? _accountSubscription;
+  bool _wasLoggedIn = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.showMyDevicesTab) {
+      _wasLoggedIn = gFFI.userModel.isLogin;
+      _myDevicesSelected = _wasLoggedIn;
+      _accountSubscription = gFFI.userModel.userName.listen((name) {
+        final loggedIn = name.isNotEmpty;
+        if (mounted && loggedIn && !_wasLoggedIn) {
+          setState(() => _myDevicesSelected = true);
+        }
+        _wasLoggedIn = loggedIn;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _accountSubscription?.cancel();
+    super.dispose();
+  }
+
+  bool get _showMyDevices => widget.showMyDevicesTab && _myDevicesSelected;
   RelativeRect? mobileTabContextMenuPos;
 
   final isOptVisiableFixed = isOptionFixed(kOptionPeerTabVisible);
@@ -91,6 +122,7 @@ class _PeerTabPageState extends State<PeerTabPage>
 
   Future<void> handleTabSelection(int tabIndex) async {
     if (tabIndex < entries.length) {
+      if (_showMyDevices) setState(() => _myDevicesSelected = false);
       if (tabIndex != gFFI.peerTabModel.currentTab) {
         gFFI.peerTabModel.setCurrentTabCachedPeers([]);
       }
@@ -119,13 +151,15 @@ class _PeerTabPageState extends State<PeerTabPage>
                 child: selectionWrap(Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Expanded(
-                        child: visibleContextMenuListener(
-                            _createSwitchBar(context))),
-                    if (stateGlobal.isPortrait.isTrue)
-                      ..._portraitRightActions(context)
-                    else
-                      ..._landscapeRightActions(context)
+                    Expanded(child: _createNavigationBar(context)),
+                    if (_showMyDevices && !stateGlobal.isPortrait.isTrue)
+                      _createPeerViewTypeSwitch(context),
+                    if (!_showMyDevices) ...[
+                      if (stateGlobal.isPortrait.isTrue)
+                        ..._portraitRightActions(context)
+                      else
+                        ..._landscapeRightActions(context),
+                    ]
                   ],
                 )),
               ),
@@ -135,6 +169,21 @@ class _PeerTabPageState extends State<PeerTabPage>
     );
   }
 
+  Widget _createNavigationBar(BuildContext context) {
+    final nativeTabs = visibleContextMenuListener(_createSwitchBar(context));
+    if (!widget.showMyDevicesTab) return nativeTabs;
+    return Row(children: [
+      BkRemoteDevicesTabButton(
+        label: translate('My devices'),
+        selected: _showMyDevices,
+        selectedColor: MyTheme.tabbar(context).selectedTextColor,
+        unselectedColor: MyTheme.tabbar(context).unSelectedTextColor,
+        onTap: () => setState(() => _myDevicesSelected = true),
+      ),
+      Expanded(child: nativeTabs),
+    ]);
+  }
+
   Widget _createSwitchBar(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
     var counter = -1;
@@ -142,9 +191,11 @@ class _PeerTabPageState extends State<PeerTabPage>
         buildDefaultDragHandles: false,
         onReorder: model.reorder,
         scrollDirection: Axis.horizontal,
-        physics: NeverScrollableScrollPhysics(),
+        physics: widget.showMyDevicesTab
+            ? const ClampingScrollPhysics()
+            : const NeverScrollableScrollPhysics(),
         children: model.visibleEnabledOrderedIndexs.map((t) {
-          final selected = model.currentTab == t;
+          final selected = !_showMyDevices && model.currentTab == t;
           final color = selected
               ? MyTheme.tabbar(context).selectedTextColor
               : MyTheme.tabbar(context).unSelectedTextColor
@@ -173,12 +224,15 @@ class _PeerTabPageState extends State<PeerTabPage>
                         child: Icon(model.tabIcon(t), color: color)
                             .paddingSymmetric(horizontal: 4),
                       ).paddingSymmetric(horizontal: 4),
-                      onTap: isOptionFixed(kOptionPeerTabIndex)
+                      onTap: isOptionFixed(kOptionPeerTabIndex) &&
+                              !(_showMyDevices && model.currentTab == t)
                           ? null
                           : () async {
                               await handleTabSelection(t);
-                              await bind.setLocalFlutterOption(
-                                  k: kOptionPeerTabIndex, v: t.toString());
+                              if (!isOptionFixed(kOptionPeerTabIndex)) {
+                                await bind.setLocalFlutterOption(
+                                    k: kOptionPeerTabIndex, v: t.toString());
+                              }
                             },
                       onHover: (value) => hover.value = value,
                     ),
@@ -187,6 +241,9 @@ class _PeerTabPageState extends State<PeerTabPage>
   }
 
   Widget _createPeersView() {
+    if (_showMyDevices) {
+      return const Expanded(child: BkRemoteDevicesPage(embedded: true));
+    }
     final model = Provider.of<PeerTabModel>(context);
     Widget child;
     if (model.visibleEnabledOrderedIndexs.isEmpty) {
@@ -604,8 +661,9 @@ class _PeerTabPageState extends State<PeerTabPage>
     final model = Provider.of<PeerTabModel>(context);
     final screenWidth = MediaQuery.of(context).size.width;
     final leftIconSize = Theme.of(context).iconTheme.size ?? 24;
-    final leftActionsSize =
-        (leftIconSize + (4 + 4) * 2) * model.visibleEnabledOrderedIndexs.length;
+    final leftActionsSize = (leftIconSize + (4 + 4) * 2) *
+        (model.visibleEnabledOrderedIndexs.length +
+            (widget.showMyDevicesTab ? 1 : 0));
     final availableWidth = screenWidth - 10 * 2 - leftActionsSize - 2 * 2;
     final searchWidth = 120;
     final otherActionWidth = 18 + 10;

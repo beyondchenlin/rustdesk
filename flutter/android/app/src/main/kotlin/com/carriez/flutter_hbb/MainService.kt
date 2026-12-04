@@ -107,6 +107,15 @@ class MainService : Service() {
             "is_start" -> {
                 isStart.toString()
             }
+            "bk_device_permissions" -> {
+                JSONObject().apply {
+                    put("service_alive", isServiceAlive)
+                    put("screen_permission", if (isServiceAlive && isReady && mediaProjection != null) "granted" else "denied")
+                    put("input_permission", if (InputService.isOpen) "granted" else "denied")
+                    // Directory-specific access cannot be inferred from service liveness.
+                    put("file_permission", "unknown")
+                }.toString()
+            }
             else -> ""
         }
     }

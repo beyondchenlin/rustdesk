@@ -211,11 +211,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
-                let trust = crate::trusted_devices::client::Session::new(
+                let account = self.handler.lc.read().unwrap().bk_account.clone();
+                if let Some(account) = &account {
+                    if let Err(error) = account.verify_peer(is_secured, pk.as_deref()) {
+                        self.handler.on_error(error);
+                        self.handle_disconnected(round);
+                        return;
+                    }
+                }
+                let trust = if account.is_some() {
+                    Ok(crate::trusted_devices::client::Session::default())
+                } else { crate::trusted_devices::client::Session::new(
                     &self.handler.lc.read().unwrap(),
                     is_secured,
                     pk.as_deref(),
-                );
+                ) };
                 match trust {
                     Ok(trust) => {
                         self.trusted_device = trust;
@@ -291,7 +301,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    let account_wait = match account.as_ref().map(|a| a.pending_network_wait()).transpose() {
+                        Ok(value) => value.flatten(),
+                        Err(error) => { self.handler.on_error(error); break; }
+                    };
                     tokio::select! {
+                        _ = tokio::time::sleep(account_wait.unwrap_or(Duration::from_secs(86400))), if account_wait.is_some() => {
+                            if let Some(account) = &account { account.cancel(); }
+                            self.handler.on_error("Account connection network wait exceeded the limit");
+                            break;
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
@@ -334,7 +353,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
                         _ = self.timer.tick() => {
-                            if last_recv_time.elapsed() >= SEC30 {
+                            if last_recv_time.elapsed() >= SEC30
+                                && !account.as_ref().is_some_and(|a| a.is_authenticating()) {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
@@ -375,7 +395,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     .as_ref()
                                     .and_then(|k| k.peer_silent_for())
                                     .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
-                            if peer_gone {
+                            if peer_gone && !account.as_ref().is_some_and(|a| a.is_authenticating()) {
                                 log::info!("Peer stopped answering, reconnecting");
                                 #[cfg(feature = "flutter")]
                                 self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
@@ -471,6 +491,11 @@ impl<T: InvokeUiSession> Remote<T> {
             .lock()
             .unwrap()
             .set_disconnected(round);
+        if _set_disconnected_ok {
+            let mut lc = self.handler.lc.write().unwrap();
+            if let Some(account) = &lc.bk_account { account.cancel(); }
+            lc.clear_account_input();
+        }
 
         #[cfg(not(target_os = "ios"))]
         if self.handler.is_default() && _set_disconnected_ok {
@@ -798,6 +823,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                if let Err(error) = crate::bk_account_connection::authorize_message(&self.handler.lc, &msg).await {
+                    self.handler.on_error(&error.to_string());
+                    return false;
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
