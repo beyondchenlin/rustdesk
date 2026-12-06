@@ -1,0 +1,28 @@
+services:
+  s6:
+    image: lejianwen/rustdesk-server-s6@sha256:eabc3d1a845b0bbb717b819c36627a261931d7325fcf5dff0a8605645a3cce62
+    container_name: lejianwen-s6-trial
+    restart: unless-stopped
+    network_mode: bridge
+    environment:
+      TZ: Asia/Shanghai
+      MUST_LOGIN: "N"
+      ENCRYPTED_ONLY: "1"
+      RELAY: s6.dongfengqi.top:22117
+      RUSTDESK_API_APP_REGISTER: "false"
+      RUSTDESK_API_RUSTDESK_ID_SERVER: s6.dongfengqi.top:22116
+      RUSTDESK_API_RUSTDESK_RELAY_SERVER: s6.dongfengqi.top:22117
+      RUSTDESK_API_RUSTDESK_API_SERVER: https://s6.dongfengqi.top
+      RUSTDESK_API_RUSTDESK_KEY_FILE: /data/id_ed25519.pub
+    ports:
+      - "127.0.0.1:23114:21114/tcp"
+      - "22115:21115/tcp"
+      - "22116:21116/tcp"
+      - "22116:21116/udp"
+      - "22117:21117/tcp"
+      - "127.0.0.1:23118:21118/tcp"
+      - "127.0.0.1:23119:21119/tcp"
+    volumes:
+      - /opt/lejianwen-s6-trial/server:/data
+      - /opt/lejianwen-s6-trial/server:/app/conf/data
+      - /opt/lejianwen-s6-trial/api:/app/data
