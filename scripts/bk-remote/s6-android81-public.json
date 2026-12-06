@@ -1,0 +1,6 @@
+{
+  "identity_server": "s6.dongfengqi.top:22116",
+  "existing_relay_endpoint": "s6.dongfengqi.top:22117",
+  "identity_public_key": "3R9MtgTpL8MgQef65fs0wFxQt5boRuLGt87IdLQcXA4=",
+  "account_origin": "https://s6.dongfengqi.top"
+}

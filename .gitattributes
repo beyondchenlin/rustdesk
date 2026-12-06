@@ -1,1 +1,9 @@
 * text=auto
+scripts/bk-remote/*81.py text eol=lf
+scripts/bk-remote/bk-public-s6.py text eol=lf
+scripts/bk-remote/build-candidate-android-s6-81.sh text eol=lf
+scripts/bk-remote/Invoke-Android-Candidate-Signing81.ps1 text eol=lf
+scripts/bk-remote/s6-android81-public.json text eol=lf
+src/bridge_generated*.rs text eol=lf
+flutter/lib/generated_bridge*.dart text eol=lf
+deploy/s6/nginx/*.conf text eol=lf
